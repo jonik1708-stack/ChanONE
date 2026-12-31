@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#eef3fb">
+  <meta name="description" content="ChanONE — веб-панель управления автомобилем Changan CS75 Plus 4gen">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ChanONE">
+  <meta name="format-detection" content="telephone=no">
+  <title>ChanONE</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/icon-512.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <div class="boot">
+      <img src="assets/icon-512.png" alt="" width="72" height="72">
+      <div class="boot-title">ChanONE</div>
+      <div class="boot-sub">Загрузка панели…</div>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="js/vendor/jsQR.js"></script>
+  <script src="js/logger.js"></script>
+  <script src="js/phone_rolling.js"></script>
+  <script src="js/phone_gate.js"></script>
+  <script src="js/license_web.js"></script>
+  <script src="js/license.js"></script>
+  <!-- duplicate brokers.js tag removed: src="js/brokers.js" is imported once by app.js/transport.js -->
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
