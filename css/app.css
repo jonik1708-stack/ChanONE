@@ -1477,3 +1477,48 @@ input[type="range"] { min-width: 0; width: 100%; }
 @media (max-width: 520px) and (max-height: 800px) {
   .hero-3d-placeholder { top: 42%; width: 68%; }
 }
+
+/* ================= 5.70: iPhone standalone PWA — safe-area / viewport / bottom nav =================
+   iOS 26 Home Screen web apps (viewport-fit=cover + black-translucent) can start with a viewport
+   that is shorter than the screen by the status-bar inset while the document is shorter than the
+   screen (WebKit 301108/313800): the fixed bottom nav then floats above an unpainted bottom strip,
+   and the locked Home layout is computed against the short viewport, so the quick actions slide
+   under the nav and cannot be scrolled to. A document at least screen-tall in standalone mode makes
+   iOS give the full-screen viewport back. Browser tabs, desktop and the Android WebView
+   (safe-area = 0, no standalone display-mode) keep the old geometry. */
+:root {
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html { min-height: min(100lvh, calc(100% + var(--safe-top))); }
+  html.home-lock { background: var(--card); }
+}
+@media (max-width: 620px) {
+  .topbar { padding-left: max(14px, var(--safe-left)); padding-right: max(14px, var(--safe-right)); }
+  .bottomnav { padding-left: max(8px, var(--safe-left)); padding-right: max(8px, var(--safe-right)); }
+  .screen { padding-left: max(14px, var(--safe-left)); padding-right: max(14px, var(--safe-right)); padding-bottom: calc(104px + var(--safe-bottom)); }
+  .screen.climate-wrap { padding-bottom: calc(104px + var(--safe-bottom)); }
+  .home-screen { padding-bottom: calc(112px + var(--safe-bottom)); }
+  /* Home lock: never taller than the real visible viewport (100dvh), with extra clearance above the nav. */
+  html.home-lock .app {
+    height: min(var(--app-h, 100dvh), 100dvh);
+    padding-bottom: calc(86px + var(--safe-bottom));
+  }
+}
+@media (max-width: 520px) {
+  .topbar { padding-left: max(14px, var(--safe-left)); padding-right: max(14px, var(--safe-right)); }
+  .brand-car { max-width: none; font-size: 16px; }
+  .brand-switch { padding-right: 2px; }
+}
+/* Narrow iPhones (393/375): free a little width so the car name is not cut by the logo/actions. */
+@media (max-width: 420px) {
+  .brand-car { font-size: 15px; }
+  .topbar-inner { gap: 8px; }
+  .brand-switch { gap: 7px; padding-left: 2px; padding-right: 0; }
+  .top-actions { gap: 4px; }
+  .status-pill { padding: 7px 8px; gap: 4px; font-size: 10.5px; }
+}
+@media (max-width: 380px) {
+  .brand-car { font-size: 14px; }
+}

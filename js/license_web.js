@@ -47,7 +47,7 @@
   var PUBLIC_KEYS = {
     1: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEKK1uafMPT6gPV5lx/gmO3+sMXX6jRyu/C06XcmUvuTDrjMebhXBmsl/ocfVdI+gJHc1ZzovOlytKy0U8FQh6rQ=='
   };
-  var APP_VERSION = '5.69';
+  var APP_VERSION = '5.70';
 
   var cached = null;
   var memVin = '';

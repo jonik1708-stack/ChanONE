@@ -6,7 +6,7 @@
  */
 'use strict';
 
-var CACHE_VERSION = 'chanone-static-5.69-201';
+var CACHE_VERSION = 'chanone-static-5.70-202';
 var PRECACHE = [
   './',
   './index.html',
