@@ -4,7 +4,7 @@ import {
   haptic, clamp, dayName, featureEnabled, normBase, isLocalHost, sleep
 } from './util.js';
 import { sha256Hex, hmacSha256Hex, hmacSha256Bytes, randomHex, pbkdf2Hex, pinHash, constantTimeEqual } from './crypto.js';
-import { parsePairing, buildPairingUri, maskKey, isV4CarMeta, isV4ChannelKey } from './pairing.js';
+import { parsePairing, buildPairingUri, maskKey, isV4CarMeta, isV4ChannelKey, parseProvisionFromUrlParts, parseProvisionUri, stripProvisionFromHref, PROVISION_VIN } from './pairing.js';
 import { TransportManager, MqttTransport, brokerFeedCheckMessage, requestBrokerFeedRefresh, nativeFetch, httpEnvelopeHeaders, V4PairingClient } from './transport.js';
 import { getBrokerFeedState, setBrokerFeedUrlsFromQr, discoverAndApplyBrokers, maybeAutoDiscoverBrokers } from './broker_feed.js';
 import { demoInitialState, demoResetState } from './demo.js';
@@ -6349,15 +6349,109 @@ async function exitDemo() {
   toast('ДЕМО выключен. Создайте подключение.', 'ok');
 }
 
+/* ================= 5.73: owner provisioning v4 (direct import) =================
+ * changan://provision?v=4&cid=…&k=<b64url 32B>&e=<epoch> (or PWA hash
+ * #provision=… / #prov=4&cid=…&k=…&e=…). Imports {v:4,cid,epoch,ck} into the
+ * existing vault exactly like a completed pairing, updates the car record,
+ * clears the URL, connects MQTT v4 and opens Home. The ck is never logged and
+ * never written to localStorage (only to SecretVault via save()). */
+let __provisionBoot = null;
+
+function clearProvisionUrl() {
+  try {
+    if (typeof location === 'undefined' || typeof history === 'undefined'
+      || typeof history.replaceState !== 'function') return;
+    const clean = stripProvisionFromHref(location.href);
+    if (clean && clean !== String(location.pathname || '') + String(location.search || '')) {
+      history.replaceState(null, '', clean);
+    } else if (location.hash) {
+      history.replaceState(null, '', String(location.pathname || '/') + (location.search || ''));
+    }
+  } catch {
+    try { history.replaceState(null, '', String(location.pathname || '/') + (location.search || '')); } catch {}
+  }
+}
+
+function readProvisionFromLocation() {
+  let hash = '', search = '';
+  try {
+    if (typeof location !== 'undefined') {
+      hash = String(location.hash || '');
+      search = String(location.search || '');
+    }
+  } catch { /* ignore */ }
+  if (!hash && !search) return null;
+  const looksHash = /^#?(?:provision(?:=|\?)|prov(?:=|&))/i.test(hash);
+  const looksQuery = /[?&](?:provision|prov)=/i.test(search);
+  if (!looksHash && !looksQuery) return null;
+  try {
+    const prov = parseProvisionFromUrlParts(hash, search);
+    clearProvisionUrl();
+    if (!prov) return null;
+    return { ok: true, provision: prov };
+  } catch (e) {
+    clearProvisionUrl();
+    return { ok: false, error: String(e?.message || 'Некорректная ссылка активации') };
+  }
+}
+
+async function importProvision(prov, opts = {}) {
+  try {
+    if (!prov || typeof prov !== 'object') throw new Error('Некорректная ссылка активации');
+    const cid = String(prov.cid || '').toLowerCase();
+    const channelKey = String(prov.channelKey || '').toLowerCase();
+    const epoch = Number(prov.epoch);
+    if (!/^c4[0-9a-f]{32}$/.test(cid) || !isV4ChannelKey(channelKey)
+      || !Number.isInteger(epoch) || epoch < 1 || epoch > 0xFFFFFFFF) {
+      throw new Error('Некорректные данные активации v4 (cid/ключ/epoch)');
+    }
+    if (typeof ensureSecretVaultReady === 'function') {
+      try { await ensureSecretVaultReady(); } catch { /* fall through to applyPairing fail-closed */ }
+    }
+    const prev = S.car && !S.car.demo ? S.car : null;
+    const same = !!(prev && String(prev.cid || prev.channelId || '').toLowerCase() === cid);
+    const vin = String(opts.vin || PROVISION_VIN || 'LS4ASE2E6TD020188').trim().toUpperCase();
+    const ok = await applyPairing({
+      v: 4,
+      cid,
+      epoch,
+      channelKey,
+      name: (same && prev.name) || 'Changan CS75 Plus',
+      vin: validVin(vin) ? vin : PROVISION_VIN,
+      host: (same && prev.host) || '',
+      port: (same && prev.port) || 8765,
+    });
+    if (!ok) {
+      S.provisionError = S.provisionError || 'Не удалось применить активацию v4';
+      try { toast('Активация: ' + S.provisionError, 'bad'); } catch {}
+      return false;
+    }
+    S.provisionError = '';
+    S.pendingProvision = null;
+    try { toast('Активация v4 применена: канал ' + cid.slice(0, 8) + '…', 'ok'); } catch {}
+    return true;
+  } catch (e) {
+    S.provisionError = String(e?.message || 'Ошибка активации v4');
+    try { toast('Активация: ' + S.provisionError, 'bad'); } catch {}
+    return false;
+  }
+}
+
 /* ================= pairing ================= */
 function screenPair() {
   const car = S.car;
   const legacyNote = S.legacyProfileV3
     ? '<div class="auth-note" style="margin-bottom:12px;border-color:var(--warn,#f59e0b)">Профиль старого формата (v3) больше не поддерживается. Секреты удалены — привяжите телефон заново по QR или коду CH4-… с экрана ГУ.</div>'
     : '';
+  const provErr = S.provisionError
+    ? `<div class="auth-note" id="provision-error" style="margin-bottom:12px;border-color:var(--warn,#f59e0b)">Активация не выполнена: ${esc(S.provisionError)}</div>`
+    : '';
+  const provWait = S.pendingProvision
+    ? '<div class="auth-note" style="margin-bottom:12px">Импорт активации v4…</div>'
+    : '';
   return `<div class="auth-wrap" style="max-width:560px">
     <div class="auth-logo"><img src="assets/icon-512.png" alt=""><div class="name">ChanONE</div><h1>Привязка к автомобилю</h1><p>Протокол v4 · QR с экрана ГУ · Bluetooth, Wi-Fi и MQTT</p></div>
-    ${legacyNote}
+    ${provErr}${provWait}${legacyNote}
     ${car ? `<div class="card" style="margin-bottom:12px"><div class="row"><div class="ico" style="width:42px;height:42px;border-radius:14px;background:var(--accent-soft);color:var(--accent-text);display:grid;place-items:center">${icon('car')}</div><div class="spacer"><div class="bold">${esc(car.name)}</div><div class="small muted">${esc(car.cid ? ('канал ' + car.cid.slice(0, 10) + '…') : (car.id || ''))}</div></div><span class="chip ok">Привязан</span></div></div>` : ''}
     <div class="card" style="text-align:center">
       <div style="width:86px;height:86px;border-radius:26px;background:var(--accent-soft);color:var(--accent-text);display:grid;place-items:center;margin:0 auto 12px">${icon('qr')}</div>
@@ -6370,7 +6464,7 @@ function screenPair() {
       <div class="card-title">Ввести код вручную</div>
       <div class="card-sub">Код CH4-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X с экрана ГУ (без VIN и пароля). Ручной код работает с обновлённым ГУ (pair_announce); если ГУ старее — сканируйте QR.</div>
       <div class="grid" style="gap:10px;margin-top:12px">
-        <div class="field"><label>Код привязки</label><input class="input" id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="CH4-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X"></div>
+        <div class="field"><label>Код привязки или ссылка активации</label><input class="input" id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="CH4-XXXXX-… или changan://provision?v=4&amp;cid=…&amp;k=…&amp;e=…"></div>
         <div class="field"><label>Имя телефона (увидите на ГУ)</label><input class="input" id="pair-name" value="ChanONE" placeholder="Например, Pixel 9"></div>
         <div class="field"><label>VIN (необязательно, для лицензии)</label><input class="input" id="pair-vin" value="${esc(car?.vin || '')}" placeholder="17 символов A-Z 0-9"></div>
         <div class="field"><label>Хост / IP ГУ (необязательно, для Wi-Fi)</label><input class="input" id="pair-host" value="" placeholder="192.168.43.1"></div>
@@ -6866,6 +6960,12 @@ async function handleQrText(text) {
     return;
   }
   if (!p || p.v !== 4) { toast('Нужен QR привязки v4 с экрана ГУ', 'bad'); return; }
+  if (p.provision) {
+    // 5.73: scanned owner provisioning QR (direct import, no pairing window).
+    try { if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady(); } catch {}
+    await importProvision(p);
+    return;
+  }
   if (p.manual) { handleManualPair(); return; }
   const qrPort = Number(p.port);
   if (!Number.isFinite(qrPort) || qrPort < 1 || qrPort > 65535) { toast('Порт ГУ: 1–65535', 'bad'); return; }
@@ -6899,6 +6999,18 @@ async function handleQrText(text) {
 }
 
 async function handleManualPair() {
+  const raw = ($('#pair-code')?.value || '').trim();
+  let prov = null;
+  if (raw) {
+    try {
+      if (/^changan:\/\/provision/i.test(raw)) prov = parseProvisionUri(raw);
+      else if (/^#?(?:provision(?:=|\?)|prov(?:=|&))/i.test(raw)) prov = parseProvisionFromUrlParts(raw, '');
+    } catch (e) {
+      toast('Активация: ' + (e?.message || 'некорректная ссылка активации'), 'bad');
+      return false;
+    }
+  }
+  if (prov) return importProvision(prov);
   const p = pairingFromForm();
   if (!p) return false;
   if (typeof manager !== 'undefined' && manager) {
@@ -10800,7 +10912,7 @@ const MANUAL = [
   ["Руководство", "Руководство: эта памятка; разделы открываются как аккордеон, можно держать несколько открытыми."],
   ["Демо-режим", "Демо-режим: имитация автомобиля без связи; сетевые настройки, брокеры, защита и сброс подключения заблокированы. Выход — в «Ещё», демо-PIN 123456."],
   ["Расписание", "Расписание климата: пока не исполняется, экран недоступен; значения по умолчанию ни на что не влияют."],
-  ["О приложении", "О приложении: ChanONE, версия 5.72; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
+  ["О приложении", "О приложении: ChanONE, версия 5.73; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
   ["Режим связи с ГУ", "Режим связи с ГУ: «Авто» — ГУ бодра 24 ч от последнего подтверждённого автозапуска; если его не было — 24 ч от использования приложения, затем штатный сон. «Всегда на связи» — ГУ не спит. «Энергосбережение» — всегда штатный сон. Источник — только state ГУ; локально режим не сохраняется, команда hold_mode_set уходит на ГУ и ждёт подтверждения. В карточке коротко: «Авто · до 08:30», «Всегда на связи», «Энергосбережение»; «Нет данных ГУ» — нет свежего state или связи (устаревший/офлайн state показывается нейтрально); «ГУ не поддерживает режим» — старая прошивка ГУ. В демо и без поддержки ГУ кнопки недоступны."],
   ["Калибровка АКБ 12 В", "Калибровка АКБ 12 В: «T-Box (сырое)» — напряжение на входе KL30; «+ Клеммы (реальное)» — поправка по мультиметру (клеммы, 6–20 В, шаг 0,1 В, ±3 В), хранится только на телефоне и не меняет данные ГУ. Поправка применяется к показаниям на телефоне. Порог пробуждения T-Box (по умолчанию 11,9 В) сравнивается с напряжением на главном экране: ниже порога запрос к T-Box не отправляется; порог хранится на телефоне и передаётся в ГУ/облако без пересборки."],
   ["Безопасность команд", "Защита команд: E2E (AES-256-GCM) шифрует команды и состояние общим ключом канала — брокер видит только шифротекст; нужны WebCrypto (HTTPS/localhost) и ключ канала. Rolling-коды — одноразовые коды, каждая команда расходует один код, защита от повтора (replay); остаток виден в строке. Двухфазное подтверждение — команда выполняется после второго подтверждения, экспериментально и только если ГУ поддерживает. «Сбросить безопасность» снимает карантин брокеров и предупреждение о подлоге на телефоне и ГУ; «Сбросить rolling-коды» выключает коды, разблокирует устройство и сбрасывает локальные коды. Сброс — только если тревога ложная."],
@@ -11281,7 +11393,7 @@ async function unbindCar(opts = {}) {
 /* ================= about ================= */
 function screenAbout() {
   return `<div class="section-head"><h2>О приложении</h2><button class="btn sm ghost" data-action="nav:more">Назад</button></div>
-    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.72</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
+    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.73</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
 }
 
 /* ================= QR scanner ================= */
@@ -12237,6 +12349,35 @@ try {
 [150, 400, 900, 1500].forEach((ms) => setTimeout(syncAppHeight, ms));
 
 load();
+// 5.73: direct owner-provisioning link (changan://provision or #provision/#prov):
+// parsed once at boot, URL hash/query cleared immediately, ck goes only to the
+// vault (via applyPairing -> save), transport starts and the app opens Home.
+try {
+  const __provRes = readProvisionFromLocation();
+  if (__provRes && __provRes.ok && __provRes.provision) {
+    S.pendingProvision = __provRes.provision;
+    S.provisionError = '';
+    __provisionBoot = (async () => {
+      try {
+        if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady();
+        const ok = await importProvision(__provRes.provision);
+        if (!ok) S.provisionError = S.provisionError || 'Не удалось сохранить активацию v4';
+        try { render(); } catch {}
+        return ok;
+      } catch (e) {
+        S.provisionError = String(e?.message || 'Ошибка импорта активации');
+        try { render(); } catch {}
+        return false;
+      }
+    })();
+    __provisionBoot.catch(() => {});
+  } else if (__provRes && __provRes.ok === false) {
+    S.provisionError = __provRes.error || 'Некорректная ссылка активации';
+    setTimeout(() => { try { toast('Активация: ' + S.provisionError, 'bad'); } catch {} }, 0);
+  }
+} catch (e) {
+  S.provisionError = 'Некорректная ссылка активации';
+}
 // 5.43: PWA service worker (static offline cache) — browser/PWA only, never in the APK WebView.
 try {
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !licenseNativeHost()
@@ -12305,6 +12446,19 @@ async function startupConnectFlow() {
   // 5.71: in the PWA the encrypted vault is decrypted asynchronously before
   // any secret is used; the native APK bridge is synchronous (instant).
   if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady();
+  // 5.73: wait for a boot-time provisioning import (if the URL carried one) so
+  // it is not connected twice and Home is shown as soon as it succeeds.
+  if (typeof __provisionBoot !== 'undefined' && __provisionBoot) {
+    let provOk = false;
+    try { provOk = await __provisionBoot; } catch { provOk = false; }
+    try { render(); } catch {}
+    try { if (!S.locked) maybeLockApp(); } catch {}
+    if (provOk) {
+      try { manager?.setAppForeground?.(true); } catch {}
+      sendPresence('startup');
+      return;
+    }
+  }
   // Re-render with restored VIN/channel labels and apply the PIN lock once the
   // vault has delivered pin.salt/pin.hash.
   try { render(); } catch {}

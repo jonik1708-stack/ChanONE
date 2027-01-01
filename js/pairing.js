@@ -210,9 +210,134 @@ function parseUriV4(q, raw) {
   });
 }
 
+/* ============ owner provisioning v4 (direct import, no HU pairing window) ============
+ * Format: changan://provision?v=4&cid=<c4+32hex>&k=<b64url 32-byte ck>&e=<epoch>
+ * Also accepted from PWA URL:
+ *   #provision=<URL-encoded changan://provision?...>
+ *   #prov=4&cid=...&k=...&e=...
+ * (and the same keys in the query string as ?provision=... / ?prov=4&...).
+ * Errors never include the k value; the returned object carries only the
+ * normalized {cid, epoch, channelKey(hex)} and no raw URI with k. */
+export const PROVISION_VIN = 'LS4ASE2E6TD020188';
+
+function _provGet(params, key) {
+  if (!params) return '';
+  if (typeof params.get === 'function') {
+    const v = params.get(key);
+    return v == null ? '' : String(v).trim();
+  }
+  const v = params[key];
+  return v == null ? '' : String(v).trim();
+}
+
+function parseProvisionParams(params, versionOverride) {
+  const verRaw = versionOverride != null ? String(versionOverride).trim() : _provGet(params, 'v');
+  if (verRaw !== '4') throw v4Error('BAD_PROVISION', 'Неподдерживаемая версия ссылки активации (нужна v=4)');
+  const cid = _provGet(params, 'cid').toLowerCase();
+  if (!/^c4[0-9a-f]{32}$/.test(cid)) throw v4Error('BAD_PROVISION', 'Некорректный cid в ссылке активации');
+  const kRaw = _provGet(params, 'k');
+  if (!kRaw || !/^[A-Za-z0-9_-]+$/.test(kRaw)) {
+    throw v4Error('BAD_PROVISION', 'Некорректный ключ канала в ссылке активации');
+  }
+  let kBytes;
+  try { kBytes = b64uDec(kRaw); } catch { throw v4Error('BAD_PROVISION', 'Некорректный ключ канала в ссылке активации'); }
+  if (!(kBytes instanceof Uint8Array) || kBytes.length !== 32) {
+    throw v4Error('BAD_PROVISION', 'Ключ канала в ссылке активации должен быть 32 байта');
+  }
+  const eRaw = _provGet(params, 'e');
+  if (!/^\d{1,10}$/.test(eRaw)) throw v4Error('BAD_PROVISION', 'Некорректный epoch в ссылке активации');
+  const epoch = Number(eRaw);
+  if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xFFFFFFFF) {
+    throw v4Error('BAD_PROVISION', 'Некорректный epoch в ссылке активации');
+  }
+  return { v: 4, provision: true, kind: 'provision', cid, epoch, channelKey: bytesToHex(kBytes) };
+}
+
+/** Strict changan://provision?v=4&cid=...&k=...&e=... parser. */
+export function parseProvisionUri(text) {
+  const t = String(text || '').trim();
+  const m = /^changan:\/\/provision(?:\?(.*))?$/i.exec(t);
+  if (!m) throw v4Error('BAD_PROVISION', 'Ссылка активации должна быть changan://provision?v=4&cid=…&k=…&e=…');
+  let params;
+  try { params = new URLSearchParams(m[1] || ''); } catch { throw v4Error('BAD_PROVISION', 'Некорректные параметры ссылки активации'); }
+  return parseProvisionParams(params);
+}
+
+/** Parse #provision=<URL-encoded changan://provision?...> or #prov=4&cid=...&k=...&e=...
+ *  Returns null when the hash/string does not look like a provisioning link. */
+export function parseProvisionHash(hash) {
+  let h = String(hash || '').trim();
+  if (!h) return null;
+  if (h.startsWith('#')) h = h.slice(1);
+  if (/^provision(?:=|\?)/i.test(h)) {
+    const rest = h.replace(/^provision/i, '');
+    if (rest.startsWith('?')) {
+      return parseProvisionParams(new URLSearchParams(rest.slice(1)));
+    }
+    // provision=<value>
+    let val = rest.slice(1);
+    try { val = decodeURIComponent(val); } catch { throw v4Error('BAD_PROVISION', 'Некорректная кодировка ссылки активации'); }
+    val = val.trim();
+    if (/^changan:\/\//i.test(val)) return parseProvisionUri(val);
+    if (/^provision(?:=|\?)/i.test(val)) return parseProvisionHash(val);
+    if (val.startsWith('?')) return parseProvisionParams(new URLSearchParams(val.slice(1)));
+    if (/^[A-Za-z0-9_-]*=?/.test(val) && /(?:^|[?&])(v|cid|k|e)=/i.test(val)) {
+      return parseProvisionParams(new URLSearchParams(val.replace(/^\?/, '')));
+    }
+    throw v4Error('BAD_PROVISION', 'Некорректная ссылка активации');
+  }
+  if (/^prov(?:=|&)/i.test(h)) {
+    const params = new URLSearchParams(h);
+    const ver = params.get('prov');
+    return parseProvisionParams(params, ver);
+  }
+  return null;
+}
+
+/** Extract provisioning from location {hash, search}. Returns null if absent;
+ *  throws BAD_PROVISION on a malformed provisioning link (without echoing k). */
+export function parseProvisionFromUrlParts(hash, search) {
+  const h = String(hash || '').trim();
+  if (h && /^#?(?:provision(?:=|\?)|prov(?:=|&))/i.test(h)) {
+    return parseProvisionHash(h);
+  }
+  const s = String(search || '').trim();
+  if (!s) return null;
+  const qs = s.startsWith('?') ? s.slice(1) : s;
+  let params;
+  try { params = new URLSearchParams(qs); } catch { return null; }
+  if (params.has('provision')) {
+    const val = String(params.get('provision') || '').trim();
+    if (/^changan:\/\//i.test(val)) return parseProvisionUri(val);
+    // ?provision=4&cid=...&k=...&e=... (rare) or encoded #provision=...
+    if (val === '4' && params.has('cid')) return parseProvisionParams(params, '4');
+    if (/^#?(?:provision|prov)/i.test(val)) return parseProvisionHash(val);
+    throw v4Error('BAD_PROVISION', 'Некорректная ссылка активации');
+  }
+  if (params.has('prov')) {
+    return parseProvisionParams(params, params.get('prov'));
+  }
+  return null;
+}
+
+/** Clean URL after provisioning import: drop the hash entirely and the
+ *  provisioning query keys (provision/prov/cid/k/e); keep path and other params. */
+export function stripProvisionFromHref(href) {
+  const u = new URL(String(href || 'https://x/'));
+  if (u.hash) u.hash = '';
+  for (const k of ['provision', 'prov', 'cid', 'k', 'e']) {
+    if (u.searchParams.has(k)) u.searchParams.delete(k);
+  }
+  const qs = u.searchParams.toString();
+  return u.pathname + (qs ? '?' + qs : '');
+}
+
 export function parsePairing(raw) {
   const text = String(raw || '').trim();
   if (!text) throw new Error('Пустая строка привязки');
+
+  // 5.73: owner provisioning URI (direct import, no HU pairing window).
+  if (/^changan:\/\/provision(?:\?|$)/i.test(text)) return parseProvisionUri(text);
 
   // Manual v4 code: CH4-XXXXX-... (optional CH4 prefix) -> 26 Crockford chars.
   if (/^CH4(?:-|\s)/i.test(text) || /^[0-9A-HJKMNP-TV-Z]{26}$/i.test(text.replace(/[\s-]/g, ''))) {
