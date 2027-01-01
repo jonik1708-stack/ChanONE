@@ -10,6 +10,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="ChanONE">
   <meta name="format-detection" content="telephone=no">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss: https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>ChanONE</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="assets/icon-512.png">
@@ -30,11 +31,10 @@
 
   <script src="js/vendor/jsQR.js"></script>
   <script src="js/logger.js"></script>
+  <script src="js/vault.js"></script>
   <script src="js/phone_rolling.js"></script>
   <script src="js/phone_gate.js"></script>
-  <script src="js/license_web.js"></script>
-  <script src="js/license.js"></script>
-  <!-- duplicate brokers.js tag removed: src="js/brokers.js" is imported once by app.js/transport.js -->
+  <!-- 5.72: legacy license_web.js/license.js removed from the phone/PWA (v4 pairing only) -->
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

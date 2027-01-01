@@ -1,10 +1,11 @@
 import { uid, normBase, isLocalHost, sleep } from './util.js';
 import {
   hmacSha256Hex, hmacSha256Bytes,
-  encryptPayload as e2eEncrypt, decryptPayload as e2eDecrypt, classifyPayload, getSignKeyHex,
-  deriveMqttPass,
-  deriveBleAdminKey,
-  deriveChannel,
+  e2eEncryptV4, e2eDecryptV4, classifyPayload,
+  deriveKeySet, v4Topic, v4PairTopic, cmdSig, ackSig, verifyAckSig,
+  httpEnvelopeHeadersV4, httpDecryptResponseV4,
+  b64uDec, b64u, bytesToHex, hexToBytes, sha256Bytes, enc, concatBytes, v4Error,
+  phonePairStart, buildPairProbe, validatePairAnnounce, parsePairCode, constantTimeEqual, randomBytes,
 } from './crypto.js';
 import { demoInitialState, demoApply } from './demo.js';
 import { MqttWsClient, normalizeWsUrl } from './mqtt-ws.js';
@@ -386,15 +387,69 @@ const ACK_CACHE_MAX_ENTRIES = 32;
 const ACK_CACHE_MAX_BYTES = 2 * 1024 * 1024;
 const ACK_CACHE_HEAVY_FIELDS = ['image_b64', 'data_b64', 'chunk_data'];
 
-/** Ключ канала хранится hex-строкой; ГУ считает HMAC по сырым байтам ключа. */
-function channelSig(key, msg) {
-  const k = String(key || '');
-  if (/^[0-9a-fA-F]{64}$/.test(k)) {
-    const kb = new Uint8Array(32);
-    for (let i = 0; i < 32; i++) kb[i] = parseInt(k.substr(i * 2, 2), 16);
-    return Array.from(hmacSha256Bytes(kb, msg)).map(b => b.toString(16).padStart(2, '0')).join('');
+/** v4 (5.72): build the HKDF key schedule from the paired car (cid + ck + epoch).
+ *  There is NO fallback to VIN/password or a raw key: without all three fields
+ *  (or with a truncated ck) the transport fails closed. */
+function keysetOfCar(car) {
+  try {
+    if (!car || typeof car !== 'object') return null;
+    const cid = String(car.cid || '').toLowerCase();
+    const epoch = Number(car.epoch);
+    const ck = String(car.channelKey || car.ck || '').trim().toLowerCase();
+    if (!/^c4[0-9a-f]{32}$/.test(cid)) return null;
+    if (!Number.isInteger(epoch) || epoch < 1) return null;
+    if (!/^[0-9a-f]{64}$/.test(ck)) return null;
+    return deriveKeySet(ck, cid, epoch);
+  } catch { return null; }
+}
+
+/** AAD suffix of a v4 MQTT topic: cmd/ack/state/status/cmd/res (last segment
+ *  is not enough for cmd/res). */
+function v4TopicSuffix(topic) {
+  const t = String(topic || '');
+  if (/\/cmd\/res$/.test(t)) return 'cmd/res';
+  return t.split('/').pop() || '';
+}
+
+function bleAad(ks, dir, sid, seq) {
+  return enc.encode(`ChanONE-v4|ble|${dir}|${ks.cid}|${Number(ks.epoch)}|${sid}|${Number(seq)}`);
+}
+
+/** BLE v4 frame: AES-256-GCM(k_ble_enc, AAD) + HMAC-SHA256(k_ble_mac, AAD|sha256(ct)). */
+async function bleEncryptFrameV4(ks, dir, sid, seq, plaintext) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw v4Error('NO_WEBCRYPTO', 'BLE v4: WebCrypto недоступен');
+  const iv = randomBytes(12);
+  const key = await subtle.importKey('raw', hexToBytes(ks.k_ble_enc), 'AES-GCM', false, ['encrypt']);
+  const ct = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: bleAad(ks, dir, sid, seq) }, key, enc.encode(String(plaintext))));
+  const ctB64 = b64u(ct);
+  const sha = bytesToHex(sha256Bytes(ct));
+  const mac = hmacSha256Hex(hexToBytes(ks.k_ble_mac),
+    `ChanONE-v4|ble|${dir}|${ks.cid}|${Number(ks.epoch)}|${sid}|${Number(seq)}|${sha}`);
+  return { v: 4, sid, seq: Number(seq), e: Number(ks.epoch), iv: b64u(iv), ct: ctB64, mac };
+}
+
+async function bleDecryptFrameV4(ks, dir, frame) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw v4Error('NO_WEBCRYPTO', 'BLE v4: WebCrypto недоступен');
+  if (!frame || Number(frame.v) !== 4 || Number(frame.e) !== Number(ks.epoch)) {
+    throw v4Error('BAD_ENVELOPE', 'BLE v4: некорректный конверт');
   }
-  return hmacSha256Hex(k, msg);
+  if (frame.sid == null || frame.seq == null) throw v4Error('BAD_ENVELOPE', 'BLE v4: нет sid/seq');
+  const iv = b64uDec(frame.iv);
+  const ct = b64uDec(frame.ct);
+  if (iv.length !== 12 || ct.length < 16) throw v4Error('BAD_LEN', 'BLE v4: некорректная длина');
+  const sha = bytesToHex(sha256Bytes(ct));
+  const expect = hmacSha256Hex(hexToBytes(ks.k_ble_mac),
+    `ChanONE-v4|ble|${dir}|${ks.cid}|${Number(ks.epoch)}|${frame.sid}|${Number(frame.seq)}|${sha}`);
+  if (!constantTimeEqual(expect, String(frame.mac || '').toLowerCase())) {
+    throw v4Error('BAD_MAC', 'BLE v4: подпись не совпала');
+  }
+  const key = await subtle.importKey('raw', hexToBytes(ks.k_ble_enc), 'AES-GCM', false, ['decrypt']);
+  const pt = await subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData: bleAad(ks, dir, frame.sid, frame.seq) }, key, ct);
+  return new TextDecoder().decode(new Uint8Array(pt));
 }
 
 /** Разбирает ответ ГУ. Подтверждением считается только явный ack/ok/result. */
@@ -528,17 +583,33 @@ export class DemoTransport extends BaseTransport {
   }
 }
 
+/* v4 (5.72): HTTP :8765 requests use the v4 AEAD envelope:
+     key  = HKDF(ck, "http-enc"|cid|epoch), mac = HKDF(ck, "http-mac"|cid|epoch)
+     AAD  = ChanONE-v4|http|<METHOD>|<PATH>|<cid>|<epoch>|<ts>|<nonce_b64>
+     headers: X-Chan-V: 4, X-Chan-Cid, X-Chan-Epoch, X-Chan-TS,
+              X-Chan-Nonce (b64url 16B), X-Chan-Env (b64url JSON v4 envelope)
+   The v3 headers X-VIN / X-TS / X-NONCE / X-DATA / X-Channel-Signature are gone;
+   no VIN/password/raw secret fallback exists. */
+export async function httpEnvelopeHeaders(carOrKs, method, path, bodyObj = null, opts = {}) {
+  if (typeof carOrKs === 'string') {
+    throw v4Error('LEGACY_V3', 'HTTP v3-конверт (VIN+пароль) удалён: нужна привязка v4');
+  }
+  let ks = carOrKs;
+  if (ks && !ks.k_http_enc) ks = keysetOfCar(carOrKs);
+  if (!ks) throw v4Error('BAD_KEYSET', 'HTTP v4: канал не готов (нужна привязка v4)');
+  return httpEnvelopeHeadersV4(ks, method, path, bodyObj, opts);
+}
+
 export class HttpTransport extends BaseTransport {
   constructor(cfg, h) {
     super(cfg, h);
     this.base = normBase(cfg.car?.base || cfg.car?.host || '', cfg.car?.port || 8765);
-    this.token = cfg.car?.key || '';
-    this.deviceSecret = cfg.car?.deviceSecret || '';
-    this.channelId = cfg.car?.channelId || '';
+    // v4: no VIN / password / pairing code is kept or transmitted.
+    this.ks = keysetOfCar(cfg.car);
+    this.cid = this.ks?.cid || '';
+    this.channelId = this.cid;
     this.channelKey = cfg.car?.channelKey || '';
-    this.vin = cfg.car?.vin || '';
-    this.secret = cfg.car?.secret || cfg.car?.password || '';
-    this._signKeyPromise = null;
+    this.epoch = Number(cfg.car?.epoch) || 0;
     this.pollTimer = null;
     this.failures = 0;
   }
@@ -561,14 +632,27 @@ export class HttpTransport extends BaseTransport {
   }
 
   async _fetch(path, opts = {}) {
-    const headers = {
-      'Content-Type': 'application/json',
-      ...(this.token ? { 'X-Pairing-Code': this.token } : {}),
-      ...(this.deviceSecret ? { 'X-Device-Secret': this.deviceSecret } : {}),
-      ...(this.channelId ? { 'X-Channel-Code': this.channelId } : {}),
-      ...(opts.headers || {}),
-    };
-    const method = opts.method || 'GET';
+    const method = String(opts.method || 'GET').toUpperCase();
+    const barePath = String(path || '/').split('?')[0] || '/';
+    // v4: /v4/ping (and /ping liveness) is plain GET without secrets; every
+    // other request requires the channel keyset and the X-Chan-* envelope.
+    let headers;
+    let wireBody = opts.body;
+    if (/\/ping$/.test(barePath) && method === 'GET') {
+      headers = { 'Content-Type': 'application/json' };
+      wireBody = undefined;
+    } else {
+      if (!this.ks) throw v4Error('BAD_KEYSET', 'HTTP v4: канал не готов (нужна привязка v4)');
+      let bodyObj = null;
+      if (opts.body) {
+        try {
+          const parsed = JSON.parse(opts.body);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) bodyObj = parsed;
+        } catch { bodyObj = null; }
+      }
+      headers = await httpEnvelopeHeaders(this.ks, method, barePath, bodyObj);
+      wireBody = (method === 'GET' || method === 'HEAD') ? undefined : '{}';
+    }
     const url = this._url(path);
     let text, status, ok;
     if (nativeHttp) {
@@ -577,7 +661,7 @@ export class HttpTransport extends BaseTransport {
       // for camera (28 s) / root_exec (30 s) via an internal allow-listed-free
       // header that MainActivity consumes and never forwards.
       try { headers['X-CC-Timeout-Ms'] = String(reqTimeout + 4000); } catch {}
-      const r = await nativeFetch(url, method, headers, opts.body, reqTimeout + 4000);
+      const r = await nativeFetch(url, method, headers, wireBody, reqTimeout + 4000);
       text = r.body;
       status = r.status;
       ok = status >= 200 && status < 400;
@@ -588,7 +672,7 @@ export class HttpTransport extends BaseTransport {
         const res = await fetch(url, {
           method,
           headers,
-          body: opts.body,
+          body: wireBody,
           signal: controller.signal,
           cache: 'no-store',
           credentials: 'omit',
@@ -609,6 +693,15 @@ export class HttpTransport extends BaseTransport {
     if (!json || typeof json !== 'object') {
       try { __ccLogTr('http', 'error_non_json', { path, method, status, bytes: text ? text.length : 0 }); } catch { /* logging only */ }
       throw new Error('ГУ вернул не JSON');
+    }
+    // v4: encrypted response envelope (AAD uses method RESP + path).
+    if (this.ks && Number(json.v) === 4 && json.alg === 'A256GCM' && typeof json.ct === 'string' && typeof json.iv === 'string') {
+      try {
+        json = await httpDecryptResponseV4(this.ks, barePath, json);
+      } catch (e) {
+        try { __ccLogTr('http', 'response_decrypt_failed', { path, method, error: e?.message || String(e) }); } catch { /* logging only */ }
+        throw new Error('HTTP v4: некорректный зашифрованный ответ ГУ: ' + (e?.message || e));
+      }
     }
     try { __ccLogTr('http', 'response', { path, method, status, native: !!nativeHttp, bytes: text ? text.length : 0 }); } catch { /* logging only */ }
     return json;
@@ -632,12 +725,12 @@ export class HttpTransport extends BaseTransport {
     // not exist on older firmware, and any HTML/404 page must not count.
     let state = null;
     try {
-      const st = await this._try(['/api/state', '/state'], { timeout: 4500 });
+      const st = await this._try(['/v4/state'], { timeout: 4500 });
       const s = st?.state || st;
       if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('ГУ не вернул состояние');
       state = s;
     } catch (e) {
-      const ping = await this._try(['/api/ping', '/ping'], { timeout: 4500 });
+      const ping = await this._try(['/v4/ping'], { timeout: 4500 });
       if (!ping || typeof ping !== 'object' || Array.isArray(ping)) throw new Error('ГУ не отвечает');
     }
     this.connected = true;
@@ -653,7 +746,7 @@ export class HttpTransport extends BaseTransport {
     this.pollTimer = setInterval(async () => {
       if (!this.connected) return;
       try {
-        const st = await this._try(['/api/state', '/state'], { timeout: 5000 });
+        const st = await this._try(['/v4/state'], { timeout: 5000 });
         const s = st?.state || st;
         if (s && typeof s === 'object') { this.failures = 0; this.emitState(s); }
       } catch (e) {
@@ -676,12 +769,13 @@ export class HttpTransport extends BaseTransport {
   }
 
   async ping() {
-    const j = await this._try(['/api/ping', '/ping'], { timeout: 4500 });
-    return { ok: true, message: j?.service || 'ГУ отвечает' };
+    const j = await this._try(['/v4/ping'], { timeout: 4500 });
+    if (Number(j?.v) !== 4) throw new Error('ГУ не поддерживает протокол v4');
+    return { ok: true, message: j?.service || 'ГУ отвечает (v4)' };
   }
 
   async getState() {
-    const st = await this._try(['/api/state', '/state'], { timeout: 5000 });
+    const st = await this._try(['/v4/state'], { timeout: 5000 });
     const s = st?.state || st;
     if (s && typeof s === 'object') this.emitState(s);
     return this.state;
@@ -698,27 +792,26 @@ export class HttpTransport extends BaseTransport {
     // seconds and requires body ts == X-TS with |now-ts| <= 30). Keep
     // params.ts (rolling) overridden by this ts.
     const ts = Math.floor(Date.now() / 1000);
+    if (!this.ks) {
+      return { ok: false, confirmed: false, pending: false, code: 'v4_not_paired', message: 'Канал v4 не готов: привяжите телефон заново' };
+    }
     const payload = {
+      v: 4,
+      cid: this.ks.cid,
+      e: this.ks.epoch,
       req_id: reqId,
       cmd: cmdName(action),
       action,
       params,
-      token: this.token,
-      channel_id: this.channelId,
       ...params,
       ts,
     };
     const body = JSON.stringify(payload);
-    const headers = { 'X-TS': String(ts) };
-    // signKey (changan-connect-sign-v1), never channelKey: no fallback.
-    if (this.vin && this.secret) {
-      this._signKeyPromise = this._signKeyPromise || getSignKeyHex(this.vin, this.secret);
-      headers['X-Channel-Signature'] = hmacSha256Hex(await this._signKeyPromise, body);
-    }
-    let j = await this._try(['/api/cmd', '/cmd'], {
+    // v4: command authentication = GCM tag + HMAC signature inside the
+    // encrypted X-Chan-Env envelope (see httpEnvelopeHeaders). No v3 headers.
+    let j = await this._try(['/v4/cmd'], {
       method: 'POST',
       body,
-      headers,
       timeout: Math.max(CAM_TIMEOUT_MS, ackTimeoutMsFor(action, params)),
     });
     const s = j?.state || j?.car_state;
@@ -944,8 +1037,8 @@ class BrokerScanPool {
       && this.host._scanPool === this && !this.host._userClosed && !this.host._emergencyPaused
       && (!client || entry.client === client);
     if (!valid()) return;
-    const suffix = String(topic).split('/').pop();
-    const isAck = suffix === 'ack' || String(topic).endsWith('/cmd/res');
+    const suffix = v4TopicSuffix(topic);
+    const isAck = suffix === 'ack' || suffix === 'cmd/res';
     if (suffix !== 'state' && suffix !== 'status' && !isAck) return;
     // 4.97: retained state/status is stored on every broker the HU ever used
     // (including sleeping check-ins) and can look fresh; it is not proof that
@@ -958,7 +1051,7 @@ class BrokerScanPool {
     if (cls.kind === 'envelope') {
       // Same E2E key as the main connection: a listener is not a bypass.
       // Plaintext / invalid envelopes are rejected exactly like the main link.
-      try { j = JSON.parse(await this.host.decryptPayload(text)); } catch { return; }
+      try { j = JSON.parse(await this.host.decryptPayload(text, suffix, 'h2p')); } catch { return; }
     } else {
       return;
     }
@@ -992,20 +1085,20 @@ class BrokerScanPool {
 export class MqttTransport extends BaseTransport {
   constructor(cfg, h) {
     super(cfg, h);
-    this.id = cfg.car?.channelId || cfg.car?.id || '';
     this.vehicleId = cfg.car?.id || '';
-    this.vin = cfg.car?.vin || '';
-    this.secret = cfg.car?.secret || cfg.car?.password || cfg.mqtt?.e2ePassword || '';
+    // v4 (5.72): cid = stable random routing id (MQTT username + topic segment);
+    // keys come only from HKDF(ck, cid, epoch). No VIN/password/raw key.
+    this.ks = keysetOfCar(cfg.car);
+    this.cid = this.ks?.cid || '';
+    this.id = this.cid;
+    this.epoch = this.ks?.epoch || 0;
     this.channelKey = cfg.car?.channelKey || '';
-    this.signKeyOverride = cfg.mqtt?.signKey || '';
     this.prefix = (cfg.mqtt?.prefix || 'changan').replace(/\/+$/, '');
-    this.token = cfg.car?.channelId || cfg.car?.key || '';
-    // 5.49 (HU 1.67.56): channelKey is never sent to the broker as-is.
-    // username stays channelId; password = HMAC-SHA256(channelKey bytes,
-    // "chanone-mqtt-auth-v1") hex lowercase (deriveMqttPass). channelKey for
-    // E2E/sign/HTTP/BLE is unchanged. Manual cfg.mqtt.password still wins.
-    this.username = cfg.mqtt?.username || this.id;
-    this.password = cfg.mqtt?.password || deriveMqttPass(this.channelKey) || this.channelKey || this.token;
+    this.username = this.ks ? this.ks.cid : '';
+    // MQTT password = lower_hex(k_mqtt), derived by HKDF-SHA256 from ck.
+    // cfg.mqtt.password / cfg.mqtt.signKey overrides are deliberately ignored:
+    // no fallback to a raw secret or the old HMAC(channelKey) scheme.
+    this.password = this.ks ? this.ks.k_mqtt : '';
     this.client = null;
     this.pending = new Map();
     this.online = false;
@@ -1235,7 +1328,10 @@ export class MqttTransport extends BaseTransport {
     } catch { return null; }
   }
 
-  topic(suffix) { return `${this.prefix}/${this.id}/${suffix}`; }
+  /** v4 topics: <prefix>/v4/<cid>/<suffix>. */
+  topic(suffix) {
+    return v4Topic(this.id || 'unpaired', suffix, this.prefix);
+  }
 
   _isFresh(ts) { return !!ts && Date.now() - ts <= this.stateMaxAgeMs; }
 
@@ -1912,8 +2008,8 @@ export class MqttTransport extends BaseTransport {
       try {
         const text = typeof payload === 'string' ? payload : String(payload ?? '');
         const cls = classifyPayload(text);
-        if (cls.kind === 'envelope') j = JSON.parse(await this.decryptPayload(text));
-        else if (cls.kind === 'plaintext') j = JSON.parse(text);
+        if (cls.kind === 'envelope') j = JSON.parse(await this.decryptPayload(text, suffix, 'h2p'));
+        else j = null;
       } catch { j = null; }
     }
     if (!j || typeof j !== 'object' || Array.isArray(j)) return false;
@@ -2713,6 +2809,12 @@ export class MqttTransport extends BaseTransport {
       try { __ccLogTr('broker', 'open_aborted', { reason: 'blocked', broker: __ccBrokerTr(broker) }); } catch { /* logging only */ }
       throw new Error('Брокер заблокирован: ' + (broker?.host || ''));
     }
+    // 5.71 (audit P0-3): fail closed instead of connecting with an empty or
+    // raw-secret password. The HU derives its password the same way.
+    if (!this.password || !this.ks) {
+      try { __ccLogTr('broker', 'open_aborted', { reason: 'no_v4_keys', broker: __ccBrokerTr(broker) }); } catch { /* logging only */ }
+      throw new Error('MQTT v4: канал не готов — привяжите телефон заново (нет ключа канала)');
+    }
     // Invalidate handlers of the previous client before closing it.
     const attempt = ++this._attemptSeq;
     const __openAt = Date.now();
@@ -2766,7 +2868,7 @@ export class MqttTransport extends BaseTransport {
       if (!this._shouldKeepSyncAck()) this._sync.reset(); // new connection: broker_sync will be sent again
       // ACKs are published QoS1 by the HU: subscribing at QoS0 silently
       // downgraded delivery to at-most-once and lost confirmations on a flaky link.
-      ['state', 'ack', 'status', 'license', 'cmd/res'].forEach(t => client.subscribe(this.topic(t), (t === 'state' || t === 'ack' || t === 'cmd/res') ? 1 : 0));
+      ['state', 'ack', 'status', 'cmd/res'].forEach(t => client.subscribe(this.topic(t), (t === 'state' || t === 'ack' || t === 'cmd/res') ? 1 : 0));
       this._startFreshCheck();
       this._callConfirmHook('handleReconnect');
       try { this.appHooks.rollingGate?.onReconnect?.(); } catch {}
@@ -2789,7 +2891,7 @@ export class MqttTransport extends BaseTransport {
 
   /* ---------------- E2E payloads ---------------- */
 
-  _canE2E() { return !!(this.vin && this.secret); }
+  _canE2E() { return !!this.ks; }
 
   _warnE2E(message, err) {
     const text = message + (err?.message ? ': ' + err.message : '');
@@ -2799,28 +2901,23 @@ export class MqttTransport extends BaseTransport {
     this.emitLog({ ts: Date.now(), action: 'e2e', ok: false, message: text, direction: 'in' });
   }
 
-  /** Promise-based E2E encrypt (tests + transport). Throws if no key/WebCrypto. */
-  async encryptPayload(plaintext) {
-    if (!this._canE2E()) throw new Error('E2E: нет VIN/пароля канала');
-    return e2eEncrypt(this.vin, this.secret, String(plaintext));
+  /** v4 E2E encrypt (phone -> HU = "cmd" / p2h by default). */
+  async encryptPayload(plaintext, suffix = 'cmd', direction = 'p2h') {
+    if (!this._canE2E()) throw v4Error('BAD_KEYSET', 'E2E v4: канал не готов (нужна привязка v4)');
+    return e2eEncryptV4(this.ks, suffix, direction, String(plaintext));
   }
 
-  /** Promise-based E2E decrypt (tests + transport). */
-  async decryptPayload(payload) {
+  /** v4 E2E decrypt with AAD bound to topic suffix + direction (h2p). */
+  async decryptPayload(payload, suffix = 'state', direction = 'h2p') {
     const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
     const cls = classifyPayload(text);
     if (cls.kind === 'envelope') {
-      if (!this._canE2E()) throw new Error('E2E: нет VIN/пароля канала');
-      return e2eDecrypt(this.vin, this.secret, cls.json);
+      if (!this._canE2E()) throw v4Error('BAD_KEYSET', 'E2E v4: канал не готов');
+      return e2eDecryptV4(this.ks, suffix, direction, cls.json);
     }
     if (cls.kind === 'plaintext') return text; // helper only: MQTT handler is strict
+    if (cls.kind === 'v2-envelope') throw v4Error('V2_REJECTED', 'E2E v2 не поддерживается — нужна привязка v4');
     throw new Error(cls.kind === 'invalid-envelope' ? 'E2E: некорректный конверт' : 'E2E: payload не JSON');
-  }
-
-  async _signKey() {
-    if (this.signKeyOverride) return this.signKeyOverride;
-    if (!this.vin || !this.secret) throw new Error('Не задан signKey (нужны VIN и пароль канала)');
-    return getSignKeyHex(this.vin, this.secret);
   }
 
   /* ---------------- Broker sync to HU ---------------- */
@@ -3250,19 +3347,19 @@ export class MqttTransport extends BaseTransport {
   async _handleMessage(topic, payload, meta = {}) {
     const secondary = meta.secondary === true;
     const text = typeof payload === 'string' ? payload : String(payload ?? '');
-    const suffix = topic.split('/').pop();
-    // Strict E2E: state/status/ack/cmd must be a valid v2 envelope. The
-    // license notice is the only plaintext message we still accept.
+    const suffix = v4TopicSuffix(topic);
+    // Strict E2E v4: every MQTT payload must be a valid v4 envelope with AAD
+    // bound to this topic/direction/epoch. Plaintext and v2 envelopes are rejected.
     // Listener pool already decrypted/validated its message: accept parsed.
     const hasParsed = secondary && meta.parsed && typeof meta.parsed === 'object';
-    const strict = suffix !== 'license' && !hasParsed;
+    const strict = !hasParsed;
     const cls = classifyPayload(text);
     let j = hasParsed ? meta.parsed : (cls.json || null);
     if (hasParsed) {
       // already decrypted and shape-checked by BrokerScanPool
     } else if (cls.kind === 'envelope') {
       try {
-        j = JSON.parse(await this.decryptPayload(text));
+        j = JSON.parse(await this.decryptPayload(text, suffix, 'h2p'));
       } catch (e) {
         try { __ccLogTr('mqtt', 'decrypt_fail', { topic, suffix, chars: text.length, error: e?.message || String(e), broker: __ccBrokerTr(this.activeBroker) }); } catch { /* logging only */ }
         this._warnE2E('Не удалось расшифровать MQTT-сообщение', e);
@@ -3270,8 +3367,9 @@ export class MqttTransport extends BaseTransport {
       }
     } else if (strict) {
       try { __ccLogTr('mqtt', 'payload_rejected', { topic, suffix, kind: cls.kind, reason: cls.kind === 'plaintext' ? 'plaintext_not_allowed' : 'invalid_envelope', chars: text.length }); } catch { /* logging only */ }
-      if (cls.kind === 'plaintext') this._warnE2E('Отклонено незашифрованное MQTT-сообщение');
-      else if (cls.kind === 'invalid-envelope') this._warnE2E('Отклонён некорректный E2E-конверт');
+      if (cls.kind === 'plaintext') this._warnE2E('Отклонено незашифрованное MQTT-сообщение (v4 требует E2E)');
+      else if (cls.kind === 'v2-envelope') this._warnE2E('Отклонён конверт v2: нужна привязка v4');
+      else if (cls.kind === 'invalid-envelope') this._warnE2E('Отклонён некорректный E2E-конверт v4');
       return;
     } else if (!j) {
       return;
@@ -3286,6 +3384,15 @@ export class MqttTransport extends BaseTransport {
     if (!shape.ok) {
       try { __ccLogTr('mqtt', 'shape_rejected', { topic, suffix, reason: shape.reason }); } catch { /* logging only */ }
       this._warnE2E('MQTT payload отклонён: ' + shape.reason); return;
+    }
+    // v4 ACK signature (if present) must verify with k_ack: wrong sig is rejected.
+    if ((suffix === 'ack' || suffix === 'cmd/res') && j && typeof j.sig === 'string' && j.sig && this.ks) {
+      const rid = j.req_id || j.requestId;
+      const status = j.status != null ? j.status : (j.result != null ? j.result : '');
+      if (!verifyAckSig(this.ks, rid, status, j.ts, j.sig)) {
+        try { __ccLogTr('mqtt', 'ack_sig_rejected', { topic, req_id: rid }); } catch { /* logging only */ }
+        return;
+      }
     }
     // A retained snapshot is delivered with retain=1 on SUBSCRIBE; live
     // publications have retain=0 even if the HU published them with retain.
@@ -3611,8 +3718,11 @@ export class MqttTransport extends BaseTransport {
   /** Reject cross-topic replays: each topic has its own expected payload shape. */
   _validateTopicPayload(topic, suffix, j) {
     if (suffix === 'license') return { ok: true };
+    if (j && j.v != null && Number(j.v) !== 4) return { ok: false, reason: 'чужой протокол (не v4)' };
+    if (j && j.cid != null && this.ks && String(j.cid).toLowerCase() !== this.ks.cid) return { ok: false, reason: 'чужой cid' };
+    if (j && j.e != null && this.ks && Number(j.e) !== this.ks.epoch) return { ok: false, reason: 'чужой epoch' };
     const isState = suffix === 'state' || topic.endsWith('/state');
-    const isAck = suffix === 'ack' || topic.endsWith('/cmd/res');
+    const isAck = suffix === 'ack' || suffix === 'cmd/res' || topic.endsWith('/cmd/res');
     const isStatus = suffix === 'status';
     const ACKISH = ['req_id', 'requestId', 'cmd', 'action', 'ok', 'ack', 'confirmed', 'pending', 'success', 'result', 'error'];
     if (isState) {
@@ -3845,14 +3955,18 @@ export class MqttTransport extends BaseTransport {
     const once = opts.once === true || isPresence;
     const noRemember = opts.noRemember === true || isPresence;
     const ts = Number(payloadIn.ts) || Date.now();
+    if (!this.ks) throw v4Error('BAD_KEYSET', 'MQTT v4: канал не готов (нужна привязка v4)');
     const payload = {
       ...payloadIn,
+      v: 4,
+      cid: this.ks.cid,
+      e: this.ks.epoch,
       req_id: reqId,
       cmd,
       ts,
-      token: payloadIn.token || this.token,
-      channel_id: payloadIn.channel_id || this.id,
+      channel_id: this.ks.cid,
     };
+    delete payload.token; // v3 pairing token is never sent in v4
     if (!payload.params || typeof payload.params !== 'object') payload.params = {};
     if (isPresence || isWakeHu || cname0 === 'get_state') {
       const bctx = __ccBatteryWakeCtx();
@@ -3882,12 +3996,10 @@ export class MqttTransport extends BaseTransport {
     for (const k of ['rolling_epoch', 'rolling_idx', 'rolling_tok']) {
       if (payload[k] != null && payload.params[k] == null) payload.params[k] = payload[k];
     }
-    // signKey (changan-connect-sign-v1) signs commands; channelKey is only
-    // MQTT auth. There is deliberately no fallback to channelKey HMAC.
-    payload.sig = channelSig(await this._signKey(), `${reqId}|${cmd}|${ts}`);
-    // Strict E2E: always encrypt. A missing key/WebCrypto is an error, never
-    // a plaintext publish.
-    const out = await this.encryptPayload(JSON.stringify(payload));
+    // v4 command signature = HMAC-SHA256(k_cmd, ChanONE-v4|cmd|cid|epoch|req_id|cmd|ts).
+    payload.sig = cmdSig(this.ks, reqId, cmd, ts);
+    // Strict E2E v4: always encrypt with AAD bound to cmd/p2h/cid/epoch.
+    const out = await this.encryptPayload(JSON.stringify(payload), 'cmd', 'p2h');
     if (!noRemember) this._rememberSent(reqId, out, payload.action || cmd, payload.params, payload);
     try {
       __ccLogTr('cmd', 'publish', {
@@ -3984,13 +4096,18 @@ export class MqttTransport extends BaseTransport {
     const key = String(reqId);
     const sent = this._sentPayloads.get(key);
     if (!sent || !sent.plain || typeof sent.plain !== 'object') return false;
+    if (!this.ks) return false;
     const plain = { ...sent.plain };
     const ts = Date.now();
     const cmd = String(plain.cmd || plain.action || sent.action || '');
+    plain.v = 4;
+    plain.cid = this.ks.cid;
+    plain.e = this.ks.epoch;
+    delete plain.token;
     plain.ts = ts;
     plain.expires_at = ts + this._cmdExpiryMs(cmd);
-    plain.sig = channelSig(await this._signKey(), `${key}|${cmd}|${ts}`);
-    const out = await this.encryptPayload(JSON.stringify(plain));
+    plain.sig = cmdSig(this.ks, key, cmd, ts);
+    const out = await this.encryptPayload(JSON.stringify(plain), 'cmd', 'p2h');
     sent.payload = out;
     sent.plain = plain;
     // The rebuilt envelope is fresh: age (_commandTooOld) counts from its ts,
@@ -6746,13 +6863,14 @@ function createBleAdapter() {
 export class BleTransport extends BaseTransport {
   constructor(cfg, h) {
     super(cfg, h);
-    this.id = cfg.car?.channelId || cfg.car?.id || '';
-    // 5.52: HU 1.67.55+ accepts only the HKDF admin key derived from channelKey
-    // (VIN+password); raw QR `bk`/password/channelKey are rejected. Legacy raw
-    // key stays only as a fallback when no channelKey can be derived at all.
-    this._channelKey = String(cfg.car?.channelKey || cfg.channelKey || '').trim();
-    this._legacyKey = cfg.car?.bleKey || cfg.bleKey || cfg.car?.secret || cfg.car?.key || '';
-    this.key = this._deriveBleKey();
+    // v4 BLE: separate HKDF subkeys k_ble_enc (AES-GCM) + k_ble_mac (HMAC).
+    // No ble_password / raw channelKey / old HKDF label fallback.
+    this.ks = keysetOfCar(cfg.car);
+    this.cid = this.ks?.cid || '';
+    this.id = this.cid;
+    this.epoch = this.ks?.epoch || 0;
+    this.key = this.ks ? this.ks.k_ble_mac : '';
+    this.bleEncKey = this.ks ? this.ks.k_ble_enc : '';
     this.adapter = null;
     this.nonce = '';
     this.seq = 0;
@@ -6784,25 +6902,13 @@ export class BleTransport extends BaseTransport {
     if (typeof window !== 'undefined') window.BleTransport = this;
   }
 
-  /** BLE admin key = HKDF-SHA256(channelKey, "changan-ble-admin-v1", "ble-admin"||0x01). */
-  _deriveBleKey() {
-    let hk = '';
-    try { hk = typeof deriveBleAdminKey === 'function' ? deriveBleAdminKey(this._channelKey) : ''; } catch { hk = ''; }
-    if (hk) return hk;
-    return this._legacyKey || '';
-  }
+  /** v4 BLE MAC key = HKDF(ck, "ble-mac"|cid|epoch); there is no fallback. */
+  _deriveBleKey() { return this.ks ? this.ks.k_ble_mac : ''; }
 
-  /** Resolve the BLE key before connect: derive channelKey from VIN+password if needed. */
   async _resolveBleKey() {
-    if (this.key) return this.key;
-    const car = this.cfg?.car || {};
-    if (typeof deriveChannel === 'function' && car.vin && (car.secret || car.password)) {
-      try {
-        const d = await deriveChannel(car.vin, car.secret || car.password);
-        if (d?.keyHex) { this._channelKey = d.keyHex; this.key = this._deriveBleKey(); }
-      } catch { /* keep legacy fallback */ }
-    }
-    if (!this.key) this.key = this._legacyKey || '';
+    if (!this.ks) throw new Error('BLE v4: канал не готов — привяжите телефон заново');
+    this.key = this.ks.k_ble_mac;
+    this.bleEncKey = this.ks.k_ble_enc;
     return this.key;
   }
 
@@ -6907,7 +7013,7 @@ export class BleTransport extends BaseTransport {
 
   async connect() {
     await this._resolveBleKey();
-    if (!this.key) throw new Error('Не задан BLE-ключ');
+    if (!this.key || !this.bleEncKey) throw new Error('BLE v4: канал не готов — привяжите телефон заново');
     this._manualDisconnect = false;
     this._clearReconnect();
     if (this.adapter) {
@@ -7090,10 +7196,15 @@ export class BleTransport extends BaseTransport {
     // `params` (the same payload HTTP/MQTT send). `state` is the companion's
     // get_state handler; there is no get_state case on the HU.
     const cmd = action === 'get_state' || action === 'refresh' ? 'state' : cmdName(action);
-    const p = JSON.stringify({ ...params, req_id: reqId, cmd, action, params, ...this._deviceIdentity() });
+    if (!this.ks) throw v4Error('BAD_KEYSET', 'BLE v4: канал не готов (нужна привязка v4)');
+    const p = JSON.stringify({
+      v: 4, cid: this.ks.cid, e: this.ks.epoch,
+      ...params, req_id: reqId, cmd, action, params, ...this._deviceIdentity(),
+    });
     const seq = ++this.seq;
-    const sig = hmacSha256Hex(this.key, `${this.nonce}|${seq}|${p}`);
-    const env = JSON.stringify({ n: this.nonce, seq, p, sig });
+    // v4 BLE frame: {v:4,sid,seq,e,iv,ct,mac} — AES-GCM(k_ble_enc) + HMAC(k_ble_mac).
+    const envObj = await bleEncryptFrameV4(this.ks, 'cmd', this.nonce, seq, p);
+    const env = JSON.stringify(envObj);
     const promise = new Promise(resolve => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId);
@@ -7129,19 +7240,19 @@ export class BleTransport extends BaseTransport {
     }
     const dec = new TextDecoder();
     // Legacy bridges (and simple native wrappers) deliver reassembled JSON.
-    if (assembled) { this._onPayload(dec.decode(bytes)); return; }
+    if (assembled) { this._onPayload(dec.decode(bytes)).catch(() => {}); return; }
     // A raw JSON payload on RESP: tolerate it, but only if the whole buffer
     // parses as JSON. A real frame whose stream byte is 0x7b cannot parse as
     // JSON because of the binary [idx][total] header that follows it.
     if (bytes.length >= 3 && bytes[0] === 0x7b) {
       const text = dec.decode(bytes);
-      try { JSON.parse(text); this._onPayload(text); return; } catch { /* framed */ }
+      try { JSON.parse(text); this._onPayload(text).catch(() => {}); return; } catch { /* framed */ }
     }
-    if (bytes.length < 3) { this._onPayload(dec.decode(bytes)); return; }
+    if (bytes.length < 3) { this._onPayload(dec.decode(bytes)).catch(() => {}); return; }
     const stream = bytes[0];
     const idx = bytes[1];
     const total = bytes[2];
-    if (!total || idx >= total) { this._onPayload(dec.decode(bytes)); return; }
+    if (!total || idx >= total) { this._onPayload(dec.decode(bytes)).catch(() => {}); return; }
     const payload = bytes.slice(3);
     let f = this.frames.get(stream);
     if (!f || idx === 0) { f = { total, parts: new Array(total), count: 0, at: Date.now() }; this.frames.set(stream, f); }
@@ -7155,13 +7266,27 @@ export class BleTransport extends BaseTransport {
     const all = new Uint8Array(len);
     let off = 0;
     for (const p of f.parts) { if (p) { all.set(p, off); off += p.length; } }
-    this._onPayload(dec.decode(all));
+    this._onPayload(dec.decode(all)).catch(() => {});
   }
 
-  _onPayload(text) {
+  async _onPayload(text) {
     let j;
     try { j = JSON.parse(text); } catch { return; }
     if (!j || typeof j !== 'object' || Array.isArray(j)) return;
+    // v4: RESP must be an encrypted+MACed v4 frame; plaintext/v3 responses are rejected.
+    if (!this.ks || Number(j.v) !== 4 || typeof j.ct !== 'string' || typeof j.iv !== 'string' || typeof j.mac !== 'string') {
+      this.emitLog({ ts: Date.now(), action: 'ble', ok: false, message: 'BLE v4: ответ без v4-конверта отклонён', direction: 'in' });
+      return;
+    }
+    try {
+      const ptText = await bleDecryptFrameV4(this.ks, 'resp', j);
+      const inner = JSON.parse(ptText);
+      if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return;
+      j = inner;
+    } catch (e) {
+      this.emitLog({ ts: Date.now(), action: 'ble', ok: false, message: 'BLE v4: ' + (e?.message || 'не удалось расшифровать ответ'), direction: 'in' });
+      return;
+    }
     // A rejected key/blocked device is not a dead link, but it must never be
     // treated as usable for commands again until a reconnect proves otherwise.
     const authErr = bleAuthErrorCode(j);
@@ -7593,7 +7718,7 @@ export class TransportManager {
 
   async connect(mode = this.mode, opts = {}) {
     const __connectAt = Date.now();
-    try { __ccLogTr('transport', 'manager_connect_begin', { mode, demo: !!this.cfg?.demo, has_car: !!this.cfg?.car, ble_key: !!this.cfg?.bleKey, auto_broker_select: this.cfg?.autoBrokerSelect !== false }); } catch { /* logging only */ }
+    try { __ccLogTr('transport', 'manager_connect_begin', { mode, demo: !!this.cfg?.demo, has_car: !!this.cfg?.car, v4_keys: !!keysetOfCar(this.cfg?.car), auto_broker_select: this.cfg?.autoBrokerSelect !== false }); } catch { /* logging only */ }
     await this.disconnect();
     // window.BrokerManager.resetSecurity() routes to the live manager.
     try { setResetSecurityHandler(opts => this.resetSecurity(opts)); } catch {}
@@ -7638,7 +7763,7 @@ export class TransportManager {
       let bleT = null;
       let httpT = null;
       let mqttT = null;
-      if (bleAvailable() && (car.bleKey || car.secret || car.key)) {
+      if (bleAvailable() && keysetOfCar(car)) {
         const b = new BleTransport(this.cfg, {
           ...h,
           onStatus: (s, d) => { if (this.ble === b && seq === this._connectSeq) this._setStatus(s, d, 'ble'); },
@@ -7655,7 +7780,7 @@ export class TransportManager {
         legs.push(['ble', b.connect().then(() => b, e => { throw e; })]);
       }
       const wantHttp = !!(car.host && isLocalHost(car.host));
-      const hasMqttCreds = !!(car.vin && (car.secret || car.password || this.cfg.mqtt?.e2ePassword));
+      const hasMqttCreds = !!keysetOfCar(car);
       const wantMqtt = hasMqttCreds || !wantHttp;
       const mk = (Cls, m) => {
         const ref = {};
@@ -8315,5 +8440,256 @@ export class TransportManager {
     if (m === 'http') return 'Wi-Fi';
     if (m === 'mqtt') return '4G / MQTT';
     return 'Авто';
+  }
+}
+
+/* ================= v4 pairing client (phone side, 5.72) =================
+ * QR flow: ticket already carries A -> pair_hello -> pair_challenge (SAS) ->
+ *          pair_confirm -> (owner presses "Connect" on HU) -> pair_transfer
+ *          (encrypted ck/cid/epoch) -> pair_ack -> pair_done.
+ * Manual code CH4-...: first pair_probe -> pair_announce (A, exp, no verifier).
+ * Runs in parallel on all usable MQTT brokers; the first complete handshake wins.
+ */
+export class V4PairingClient {
+  constructor(cfg = {}) {
+    this.prefix = String(cfg.prefix || 'changan').replace(/\/+$/, '') || 'changan';
+    this.host = String(cfg.host || '').trim();
+    this.port = Number(cfg.port) || 8765;
+    this.brokers = Array.isArray(cfg.brokers) && cfg.brokers.length
+      ? normalizeBrokers(cfg.brokers)
+      : getBrokers();
+  }
+
+  _makeQueue() {
+    const queue = [];
+    let waiter = null;
+    const push = (text) => {
+      let j;
+      try { j = JSON.parse(text); } catch { return; }
+      if (!j || typeof j !== 'object') return;
+      if (waiter) { const w = waiter; waiter = null; w(j); }
+      else queue.push(j);
+    };
+    const next = (timeoutMs) => new Promise((resolve, reject) => {
+      if (queue.length) { resolve(queue.shift()); return; }
+      const timer = setTimeout(() => { waiter = null; reject(new Error('timeout')); }, Math.max(50, timeoutMs));
+      waiter = (j) => { clearTimeout(timer); resolve(j); };
+    });
+    const waitMatch = async (pred, timeoutMs, untilMs = 0) => {
+      const end = Date.now() + Math.max(50, timeoutMs);
+      for (;;) {
+        const remain = end - Date.now();
+        if (remain <= 0) throw new Error('timeout');
+        if (untilMs && Date.now() > untilMs) throw new Error('окно привязки истекло');
+        const j = await next(untilMs ? Math.min(remain, Math.max(100, untilMs - Date.now())) : remain);
+        const r = pred(j);
+        if (r) return { msg: j, val: r };
+      }
+    };
+    return { push, waitMatch };
+  }
+
+  async _mqttAttempt(broker, info, clients, ctl) {
+    const topic = v4PairTopic(info.routeHex, this.prefix);
+    const q = this._makeQueue();
+    const client = new MqttWsClient({
+      url: brokerWsUrl(broker),
+      clientId: 'cc-pair-' + uid().slice(0, 8),
+      username: 'pair-' + info.routeHex,
+      password: randomHex(16),
+      wsOpenTimeoutMs: 6000,
+      connackTimeoutMs: 6000,
+      autoReconnect: false,
+      onMessage: (t, payload) => { if (String(t) === topic) q.push(String(payload ?? '')); },
+      onError: () => {},
+    });
+    clients.add(client);
+    try {
+      await client.connect();
+      if (ctl.aborted) throw new Error('aborted');
+      try { client.subscribe(topic, 1); } catch { /* publish still possible */ }
+      await sleep(120);
+      if (ctl.aborted) throw new Error('aborted');
+      const publish = (msg) => client.publish(topic, JSON.stringify(msg), 1);
+      return await this._exchange(info, q, publish, ctl);
+    } finally {
+      try { client.close(); } catch {}
+      clients.delete(client);
+    }
+  }
+
+  async _exchange(info, q, publish, ctl) {
+    let route = info.route;
+    let code = info.code;
+    let a = info.a;
+    let expMs = info.expMs;
+    let huName = info.huName || '';
+    if (info.manual || !a) {
+      publish(buildPairProbe(info.routeHex, Date.now()));
+      info.onProgress?.('probe', {});
+      const ann = await q.waitMatch(
+        (j) => (Number(j.v) === 4 && j.t === 'pair_announce' && String(j.route || '').toLowerCase() === info.routeHex) ? j : null,
+        Math.min(10000, Math.max(2000, expMs ? expMs - Date.now() : 10000)));
+      const va = validatePairAnnounce(ann, info.routeHex, Date.now());
+      a = va.a;
+      expMs = va.expMs;
+      huName = va.huName || huName;
+      info.onProgress?.('announce', { huName });
+      if (expMs && Date.now() > expMs) throw new Error('окно привязки истекло');
+    }
+    if (ctl.aborted) throw new Error('aborted');
+    const session = await phonePairStart(
+      { route, code, a, expMs },
+      { name: info.phoneName, nowMs: Date.now() });
+    publish(session.hello);
+    info.onProgress?.('hello', {});
+    const ch = await q.waitMatch(
+      (j) => (Number(j.v) === 4 && j.t === 'pair_challenge' && String(j.route || '').toLowerCase() === info.routeHex) ? j : null,
+      15000);
+    const chInfo = await session.onChallenge(ch.msg);
+    if (ctl.aborted) throw new Error('aborted');
+    info.onProgress?.('challenge', { sas: chInfo.sas, phoneName: chInfo.phoneName, huName });
+    const confirm = session.confirm();
+    publish(confirm);
+    info.onProgress?.('confirmed', { sas: chInfo.sas });
+    const timeoutTransfer = Math.min(150000, Math.max(5000, (expMs || Date.now() + 30000) - Date.now() + 10000));
+    const tr = await q.waitMatch(
+      (j) => (Number(j.v) === 4 && j.t === 'pair_transfer' && (!j.route || String(j.route).toLowerCase() === info.routeHex)) ? j : null,
+      timeoutTransfer);
+    const ack = await session.onTransfer(tr.msg);
+    publish(ack);
+    info.onProgress?.('transfer', {});
+    const done = await q.waitMatch(
+      (j) => (Number(j.v) === 4 && j.t === 'pair_done' && (!j.route || String(j.route).toLowerCase() === info.routeHex)) ? j : null,
+      12000);
+    session.onDone(done.msg);
+    const res = session.result;
+    if (!res) throw new Error('привязка не завершена');
+    info.onProgress?.('done', {});
+    return { ok: true, ...res, huName: res.huName || huName, sas: session.sas, via: 'mqtt' };
+  }
+
+  async _postJson(base, path, body, timeoutMs = 8000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+        cache: 'no-store',
+        credentials: 'omit',
+      });
+      const text = await res.text();
+      let json = null;
+      try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${json?.error || String(text).slice(0, 80)}`);
+      if (!json || typeof json !== 'object') throw new Error('HTTP: не JSON');
+      return json;
+    } finally { clearTimeout(timer); }
+  }
+
+  /** Best-effort local HTTP pairing (POST /v4/pair/hello|confirm|ack; transfer via poll). */
+  async _httpAttempt(info, clients, ctl) {
+    if (!info.a || info.manual) throw new Error('HTTP-привязка v4: нужен QR (ручной код — через MQTT)');
+    const base = normBase(this.host, this.port);
+    if (ctl.aborted) throw new Error('aborted');
+    const q = this._makeQueue();
+    let client = null;
+    const post = async (path, msg) => {
+      const j = await this._postJson(base, path, msg, 8000);
+      q.push(JSON.stringify(j));
+      // Some HU builds return the next pairing message directly in the response.
+      return j;
+    };
+    const session = await phonePairStart(
+      { route: info.route, code: info.code, a: info.a, expMs: info.expMs },
+      { name: info.phoneName, nowMs: Date.now() });
+    await post('/v4/pair/hello', session.hello);
+    info.onProgress?.('hello', {});
+    const ch = await q.waitMatch(
+      (j) => (Number(j.v) === 4 && j.t === 'pair_challenge') ? j : null, 12000);
+    const chInfo = await session.onChallenge(ch.msg);
+    info.onProgress?.('challenge', { sas: chInfo.sas, phoneName: chInfo.phoneName });
+    const confirm = session.confirm();
+    await post('/v4/pair/confirm', confirm);
+    info.onProgress?.('confirmed', { sas: chInfo.sas });
+    // Transfer arrives only after the owner pressed Connect on the HU: poll.
+    const until = Math.min(Date.now() + 150000, (info.expMs || Date.now() + 120000) + 10000);
+    let trMsg = null;
+    for (;;) {
+      if (ctl.aborted) throw new Error('aborted');
+      if (Date.now() > until) throw new Error('окно привязки истекло');
+      try {
+        const poll = await this._postJson(base, '/v4/pair/poll', {
+          v: 4, t: 'pair_poll', route: info.routeHex, ct_sha256: '',
+        }, 8000);
+        if (poll && Number(poll.v) === 4 && poll.t === 'pair_transfer') { trMsg = poll; break; }
+      } catch { /* HU may not implement poll yet */ }
+      await sleep(1200);
+    }
+    const ack = await session.onTransfer(trMsg);
+    await post('/v4/pair/ack', ack);
+    info.onProgress?.('transfer', {});
+    const done = await q.waitMatch(
+      (j) => (Number(j.v) === 4 && j.t === 'pair_done') ? j : null, 8000).catch(() => null);
+    if (done) session.onDone(done.msg);
+    const res = session.result;
+    if (!res) throw new Error('привязка не завершена');
+    info.onProgress?.('done', {});
+    return { ok: true, ...res, sas: session.sas, via: 'http' };
+  }
+
+  /**
+   * Run the v4 pairing. params:
+   *   ticket: { routeHex, route?, code?/codeText?, aBytes/a?, expMs, manual? }
+   *   phoneName, onProgress(stage, data)
+   */
+  async pair(params = {}) {
+    let t = params.ticket || {};
+    let route, code;
+    if (t.route instanceof Uint8Array && t.code instanceof Uint8Array) {
+      route = t.route; code = t.code;
+    } else {
+      const parsed = parsePairCode(t.codeText || t.code || '');
+      route = parsed.route; code = parsed.code;
+    }
+    const routeHex = bytesToHex(route);
+    let a = t.aBytes instanceof Uint8Array ? t.aBytes : null;
+    if (!a && t.a) a = b64uDec(t.a);
+    const info = {
+      route, code, routeHex, a,
+      expMs: Number(t.expMs || t.exp_ms || 0),
+      manual: t.manual === true || !a,
+      phoneName: String(params.phoneName || 'ChanONE phone').slice(0, 64),
+      huName: String(t.huName || t.name || '').slice(0, 64),
+      onProgress: typeof params.onProgress === 'function' ? params.onProgress : null,
+    };
+    if (!info.manual && info.expMs && Date.now() > info.expMs) {
+      throw v4Error('OFFER_EXPIRED', 'Окно привязки истекло — обновите QR/код на ГУ');
+    }
+    const ctl = { aborted: false };
+    const clients = new Set();
+    const attempts = [];
+    if (this.host) attempts.push(this._httpAttempt(info, clients, ctl));
+    for (const b of (this.brokers || [])) {
+      if (!b || (typeof isBrokerBlocked === 'function' && isBrokerBlocked(b))) continue;
+      attempts.push(this._mqttAttempt(b, info, clients, ctl));
+    }
+    if (!attempts.length) throw new Error('Нет доступных брокеров для привязки v4');
+    try {
+      const res = await Promise.any(attempts);
+      ctl.aborted = true;
+      return res;
+    } catch (e) {
+      ctl.aborted = true;
+      const errs = (e && Array.isArray(e.errors)) ? e.errors.map(x => x?.message || String(x)) : [e?.message || String(e)];
+      const uniq = [...new Set(errs)].slice(0, 3);
+      throw new Error('Привязка v4 не завершена: ' + (uniq.join('; ') || 'нет ответа ГУ'));
+    } finally {
+      ctl.aborted = true;
+      for (const c of clients) { try { c.close(); } catch {} }
+    }
   }
 }

@@ -6,7 +6,7 @@
  */
 'use strict';
 
-var CACHE_VERSION = 'chanone-static-5.70-202';
+var CACHE_VERSION = 'chanone-static-5.72-204';
 var PRECACHE = [
   './',
   './index.html',
@@ -14,10 +14,9 @@ var PRECACHE = [
   './css/app.css',
   './js/vendor/jsQR.js',
   './js/logger.js',
+  './js/vault.js',
   './js/phone_rolling.js',
   './js/phone_gate.js',
-  './js/license_web.js',
-  './js/license.js',
   './js/app.js',
   './js/car3d.js',
   './js/vendor/three/three.module.min.js',
@@ -82,6 +81,25 @@ self.addEventListener('fetch', function (event) {
         return resp;
       }).catch(function () {
         return caches.match('./index.html').then(function (hit) {
+          return hit || caches.match('./');
+        });
+      })
+    );
+    return;
+  }
+
+  // 5.71 (audit P1-4): JS/CSS are network-first so a fresh release is picked
+  // up even before the manual CACHE_VERSION bump; cache is the offline fallback.
+  if (/\.(?:js|css)$/i.test(url.pathname)) {
+    event.respondWith(
+      fetch(req).then(function (resp) {
+        if (resp && resp.ok && resp.type === 'basic') {
+          var copy = resp.clone();
+          caches.open(CACHE_VERSION).then(function (cache) { cache.put(req, copy); }).catch(function () {});
+        }
+        return resp;
+      }).catch(function () {
+        return caches.match(req).then(function (hit) {
           return hit || caches.match('./');
         });
       })

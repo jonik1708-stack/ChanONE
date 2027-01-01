@@ -3,9 +3,9 @@ import {
   $, $$, esc, uid, fmtTime, fmtDateTime, relTime, storeGet, storeSet, storeDel,
   haptic, clamp, dayName, featureEnabled, normBase, isLocalHost, sleep
 } from './util.js';
-import { sha256Hex, hmacSha256Hex, hmacSha256Bytes, randomHex, pbkdf2Hex, pinHash, constantTimeEqual, deriveChannel, getSignKeyHex } from './crypto.js';
-import { parsePairing, buildPairingUri, maskKey } from './pairing.js';
-import { TransportManager, MqttTransport, brokerFeedCheckMessage, requestBrokerFeedRefresh, nativeFetch } from './transport.js';
+import { sha256Hex, hmacSha256Hex, hmacSha256Bytes, randomHex, pbkdf2Hex, pinHash, constantTimeEqual } from './crypto.js';
+import { parsePairing, buildPairingUri, maskKey, isV4CarMeta, isV4ChannelKey } from './pairing.js';
+import { TransportManager, MqttTransport, brokerFeedCheckMessage, requestBrokerFeedRefresh, nativeFetch, httpEnvelopeHeaders, V4PairingClient } from './transport.js';
 import { getBrokerFeedState, setBrokerFeedUrlsFromQr, discoverAndApplyBrokers, maybeAutoDiscoverBrokers } from './broker_feed.js';
 import { demoInitialState, demoResetState } from './demo.js';
 import { createCameraQuad } from './camera.js';
@@ -23,6 +23,174 @@ function __ccLogApp(category, event, data) {
 const APP_KEY = 'changan_connect_web_v1';
 // 5.48: saved cars for the topbar switcher (array of Car objects, same shape as S.car).
 const CARS_KEY = 'changan_cars_v1';
+
+/* ================= 5.71 SecretVault (audit P0-1 / P1-2) =================
+   In the APK secrets live in the Android Keystore SecretVault (js/vault.js
+   -> window.ChanVault); in the PWA in an encrypted IndexedDB blob under a
+   non-extractable CryptoKey (or session-only when WebCrypto/IDB is missing).
+   localStorage holds only a sanitized copy of cars/settings: no pairing code,
+   password, VIN, BLE/channel keys, PIN hash/salt. S.car/S.cars in memory keep
+   the full shape so the rest of the UI/transports work unchanged. */
+/* v4 (5.72): a car profile holds only { cid, epoch, channelKey } as its channel.
+ * `channelKey` (= 32-byte ck, hex) is the ONLY secret and lives solely in the
+ * Keystore/WebCrypto vault; cid/epoch/vin/name are non-secret metadata.
+ * The v3 fields below are never written and are stripped/rejected on load. */
+const VAULT_CAR_FIELDS = ['channelKey'];
+const LEGACY_CAR_FIELDS = ['secret', 'password', 'key', 'bleKey', 'deviceSecret', 'pairingCode', 'ck', 'ble_admin'];
+const VAULT_PIN_SALT = 'pin.salt';
+const VAULT_PIN_HASH = 'pin.hash';
+
+function secretVault() {
+  try { return (typeof window !== 'undefined' && window.SecretVault) || null; } catch { return null; }
+}
+
+function initSecretVaultSync() {
+  try {
+    const v = secretVault();
+    if (v && typeof v.initSync === 'function') v.initSync();
+  } catch {}
+}
+
+const __vaultCache = Object.create(null);
+
+function vaultSetRecords(rec) {
+  const v = secretVault();
+  if (!v || !rec) return false;
+  const diff = {};
+  for (const k of Object.keys(rec)) {
+    const s = String(rec[k]);
+    if (__vaultCache[k] !== s) diff[k] = s;
+  }
+  if (!Object.keys(diff).length) return true;
+  const ok = v.setMany(diff) !== false;
+  if (ok) for (const k of Object.keys(diff)) __vaultCache[k] = diff[k];
+  return ok;
+}
+
+function vaultRemoveKeys(keys) {
+  const list = (Array.isArray(keys) ? keys : []).filter(Boolean);
+  const v = secretVault();
+  if (!v || !list.length) return;
+  v.removeMany(list);
+  for (const k of list) delete __vaultCache[k];
+}
+
+function carVaultId(car) {
+  if (!car || typeof car !== 'object') return '';
+  if (!car.id) {
+    const basis = String(car.cid || car.channelId || car.host || '').trim();
+    car.id = 'CAR-' + (basis ? basis.slice(-6).toUpperCase().replace(/[^A-Z0-9]/g, '') : uid().slice(0, 6).toUpperCase());
+  }
+  return String(car.id);
+}
+
+function carVaultKey(car) {
+  const id = carVaultId(car);
+  return id ? 'car:' + id : '';
+}
+
+function carVaultRecord(car) {
+  const rec = {};
+  if (!car || typeof car !== 'object' || car.demo) return rec;
+  for (const f of VAULT_CAR_FIELDS) {
+    if (car[f] != null && String(car[f]) !== '') rec[f] = String(car[f]);
+  }
+  return rec;
+}
+
+function stripCarSecrets(car) {
+  if (!car || typeof car !== 'object') return car;
+  const copy = safeClone(car);
+  if (copy && typeof copy === 'object' && !copy.demo) {
+    for (const f of [...VAULT_CAR_FIELDS, ...LEGACY_CAR_FIELDS]) {
+      try { delete copy[f]; } catch {}
+    }
+  }
+  return copy;
+}
+
+function vaultAdoptPin(legacySalt, legacyHash) {
+  const v = secretVault();
+  if (!v) return false;
+  const rec = {};
+  if (legacySalt) rec[VAULT_PIN_SALT] = String(legacySalt);
+  if (legacyHash) rec[VAULT_PIN_HASH] = String(legacyHash);
+  if (!Object.keys(rec).length) return false;
+  return vaultSetRecords(rec);
+}
+
+function vaultMergeCar(car) {
+  if (!car || typeof car !== 'object' || car.demo) return car;
+  const v = secretVault();
+  if (!v) return car;
+  let rec = {};
+  try { rec = JSON.parse(v.get(carVaultKey(car)) || '{}') || {}; } catch { rec = {}; }
+  for (const f of VAULT_CAR_FIELDS) {
+    if ((car[f] == null || String(car[f]) === '') && rec[f] != null && String(rec[f]) !== '') {
+      car[f] = String(rec[f]);
+    }
+  }
+  return car;
+}
+
+/* 5.72: remove leftover phone license codes (legacy v3 license screen/module
+ * removed) from the vault and localStorage. Only the v4 channel remains. */
+function purgeLegacyPhoneSecrets() {
+  try { vaultRemoveKeys(['license.code', 'license.web.code']); } catch {}
+  try {
+    for (const k of ['chanone_license_web', 'chanone_license_web_car', 'chanone_license_web_seen',
+      'chanone_license', 'changan_connect_web_license']) {
+      try { localStorage.removeItem(k); } catch {}
+    }
+  } catch {}
+}
+
+// Legacy profile migration: move plaintext secrets already read from
+// localStorage into the vault. Returns true when something was written.
+function vaultAdoptCar(car) {
+  const v = secretVault();
+  if (!v || !car || typeof car !== 'object' || car.demo) return false;
+  const rec = carVaultRecord(car);
+  if (!Object.keys(rec).length) return false;
+  const key = carVaultKey(car);
+  return vaultSetRecords({ [key]: JSON.stringify(rec) });
+}
+
+// Store records for every known car and remove orphan car:* vault keys.
+function vaultSyncCars(extraCars = []) {
+  const v = secretVault();
+  if (!v) return;
+  const wanted = {};
+  const addCar = (c) => {
+    if (!c || typeof c !== 'object' || c.demo) return;
+    const key = carVaultKey(c);
+    if (!key) return;
+    const rec = carVaultRecord(c);
+    if (Object.keys(rec).length) wanted[key] = JSON.stringify(rec);
+  };
+  for (const c of (Array.isArray(S.cars) ? S.cars : [])) addCar(c);
+  addCar(S.car);
+  for (const c of (Array.isArray(extraCars) ? extraCars : [])) addCar(c);
+  if (Object.keys(wanted).length) vaultSetRecords(wanted);
+  // Before the async PWA vault is hydrated, mem lacks persisted cars of other
+  // profiles: never prune car:* keys until hydration finished.
+  let hydrated = true;
+  try { hydrated = typeof v.hydrated !== 'function' || v.hydrated() === true; } catch { hydrated = true; }
+  if (!hydrated) return;
+  let have = [];
+  try { have = v.keys() || []; } catch { have = []; }
+  const stale = have.filter(k => String(k).indexOf('car:') === 0 && !(k in wanted));
+  if (stale.length) vaultRemoveKeys(stale);
+}
+
+function carsForStorage(list) {
+  return (Array.isArray(list) ? list : []).map(c => stripCarSecrets(c));
+}
+
+function persistCarsList() {
+  vaultSyncCars();
+  storeSet(CARS_KEY, carsForStorage(S.cars));
+}
 
 /* 5.44: structuredClone is missing on Safari/iOS < 15.4; safe JSON fallback
    for plain settings/car state objects so the module never fails to load. */
@@ -249,29 +417,23 @@ let holdModeNotice = null;
    in localStorage `changan_cars_v1` as an array of Car objects (same shape as
    S.car); the current car is S.car. A demo car is never saved. */
 function savedCarValid(c) {
-  return !!(c && typeof c === 'object' && !Array.isArray(c) && !c.demo
-    && (c.id || c.vin || c.key || c.secret || c.host));
+  return !!(c && typeof c === 'object' && !Array.isArray(c) && !c.demo && isV4CarMeta(c));
 }
 
-/** Same saved car: same id, same VIN, or same host + pairing key/secret. */
+/** Same saved car = same v4 cid (or same local id). VIN is only metadata. */
 function sameSavedCar(a, b) {
   if (!a || !b) return false;
+  const ac = String(a.cid || a.channelId || '').toLowerCase();
+  const bc = String(b.cid || b.channelId || '').toLowerCase();
+  if (ac && bc) return ac === bc;
   const aid = String(a.id || '').trim();
   const bid = String(b.id || '').trim();
-  if (aid && bid && aid === bid) return true;
-  const av = String(a.vin || '').trim().toUpperCase();
-  const bv = String(b.vin || '').trim().toUpperCase();
-  if (av && bv && av === bv) return true;
-  const ah = String(a.host || '').trim().toLowerCase();
-  const bh = String(b.host || '').trim().toLowerCase();
-  const ak = String(a.key || a.secret || '').trim();
-  const bk = String(b.key || b.secret || '').trim();
-  return !!(ah && bh && ah === bh && ak && bk && ak === bk);
+  return !!(aid && bid && aid === bid);
 }
 
-/** Stable key for a saved car row (id, then VIN, then pairing key, then index). */
+/** Stable key for a saved car row (id, then cid, then index). */
 function savedCarId(c, i) {
-  return String(c?.id || c?.vin || c?.key || (i != null ? 'idx:' + i : ''));
+  return String(c?.id || c?.cid || c?.channelId || (i != null ? 'idx:' + i : ''));
 }
 
 function dedupeCarsList(list) {
@@ -309,15 +471,38 @@ function upsertSavedCar(car) {
 function syncSavedCars() {
   if (!Array.isArray(S.cars)) S.cars = [];
   if (S.car && savedCarValid(S.car)) upsertSavedCar(S.car);
-  storeSet(CARS_KEY, S.cars);
+  persistCarsList();
   return S.cars;
 }
 
-/** Load the saved list; migration: no list yet -> build it from the current car. */
+/** Remove vault car:* records that do not belong to a v4 profile (legacy v3). */
+function purgeLegacyVaultCars() {
+  const v = secretVault();
+  if (!v) return;
+  const allowed = new Set();
+  for (const c of [...(Array.isArray(S.cars) ? S.cars : []), S.car]) {
+    if (c && !c.demo && isV4CarMeta(c)) { const k = carVaultKey(c); if (k) allowed.add(k); }
+  }
+  try {
+    const stale = (v.keys() || []).filter(k => String(k).indexOf('car:') === 0 && !allowed.has(k));
+    if (stale.length) vaultRemoveKeys(stale);
+  } catch {}
+}
+
+/** Load the saved list. v4 only: legacy v3 profiles are rejected, not migrated. */
 function loadSavedCars() {
-  S.cars = dedupeCarsList(storeGet(CARS_KEY, null));
+  const rawStored = storeGet(CARS_KEY, null);
+  const rawArr = Array.isArray(rawStored) ? rawStored : [];
+  const hadLegacy = rawArr.some(c => c && typeof c === 'object' && !c.demo && !isV4CarMeta(c));
+  if (hadLegacy) S.legacyProfileV3 = true;
+  const stored = dedupeCarsList(rawArr);
+  // v4: cid/epoch live in localStorage metadata, ck comes from the vault
+  // (async hydration in the PWA is re-applied in applyVaultToState).
+  for (const c of stored) vaultMergeCar(c);
+  S.cars = stored;
   if (S.car && savedCarValid(S.car)) upsertSavedCar(S.car);
-  storeSet(CARS_KEY, S.cars);
+  persistCarsList();
+  purgeLegacyVaultCars();
   return S.cars;
 }
 
@@ -331,10 +516,11 @@ function findSavedCarIndex(id) {
   }
   let i = S.cars.findIndex(c => String(c?.id || '') === s);
   if (i >= 0) return i;
+  const low = s.toLowerCase();
+  i = S.cars.findIndex(c => String(c?.cid || c?.channelId || '').toLowerCase() === low);
+  if (i >= 0) return i;
   const up = s.toUpperCase();
   i = S.cars.findIndex(c => String(c?.vin || '').trim().toUpperCase() === up);
-  if (i >= 0) return i;
-  i = S.cars.findIndex(c => String(c?.key || '') === s || String(c?.secret || '') === s);
   if (i >= 0) return i;
   if (/^\d+$/.test(s)) {
     const n = Number(s);
@@ -349,22 +535,43 @@ function removeCurrentCarFromList() {
   const i = S.cars.findIndex(c => sameSavedCar(c, S.car));
   if (i < 0) return false;
   S.cars.splice(i, 1);
-  storeSet(CARS_KEY, S.cars);
+  persistCarsList();
   return true;
 }
 
 function clearSavedCars() {
   S.cars = [];
+  try {
+    const v = secretVault();
+    if (v) {
+      const ks = (v.keys() || []).filter(k => String(k).indexOf('car:') === 0);
+      if (ks.length) vaultRemoveKeys(ks);
+    }
+  } catch {}
   try { storeDel(CARS_KEY); } catch {}
 }
 
 function save() {
   syncSavedCars();
+  const v = secretVault();
+  if (v) {
+    try {
+      const extra = S.demoBackup && S.demoBackup.car ? [S.demoBackup.car] : [];
+      vaultSyncCars(extra);
+      const pinRec = {};
+      if (S.pinSalt) pinRec[VAULT_PIN_SALT] = String(S.pinSalt);
+      if (S.pinHash) pinRec[VAULT_PIN_HASH] = String(S.pinHash);
+      if (Object.keys(pinRec).length) vaultSetRecords(pinRec);
+      const rmPin = [];
+      if (!S.pinSalt) rmPin.push(VAULT_PIN_SALT);
+      if (!S.pinHash) rmPin.push(VAULT_PIN_HASH);
+      if (rmPin.length) vaultRemoveKeys(rmPin);
+    } catch {}
+  }
   storeSet(APP_KEY, {
     account: S.account,
-    car: S.car,
-    pinSalt: S.pinSalt,
-    pinHash: S.pinHash,
+    car: stripCarSecrets(S.car),
+    ...(v ? {} : { pinSalt: S.pinSalt, pinHash: S.pinHash }),
     pinLock: S.pinLock === true,
     settings: S.settings,
     btKey: S.btKey,
@@ -382,21 +589,50 @@ function save() {
     lastUpdate: S.lastUpdate,
     lastPayloadTs: S.lastPayloadTs || 0,
     transfer: S.transfer,
-    demoBackup: S.demoBackup,
+    demoBackup: (v && S.demoBackup && typeof S.demoBackup === 'object')
+      ? { ...S.demoBackup, car: stripCarSecrets(S.demoBackup.car) }
+      : S.demoBackup,
   });
 }
 
 function load() {
+  initSecretVaultSync();
   const d = storeGet(APP_KEY, null) || {};
   // First launch has no preset car/credentials: pairing (VIN + channel password
   // or QR) is required. The default broker URL is public and carries no
   // identity; DEMO stays opt-in.
   S.account = d.account || { name: 'Владелец', email: '' };
+  S.legacyProfileV3 = false;
   S.car = d.car || null;
+  // v4 (5.72): a legacy v3 profile (VIN+code / no cid+epoch) is NOT migrated:
+  // its secrets are dropped and the user must pair again with the v4 QR/code.
+  if (S.car && !S.car.demo && !isV4CarMeta(S.car)) {
+    S.legacyProfileV3 = true;
+    S.car = null;
+  }
+  if (S.car) vaultMergeCar(S.car);
   // Multi-car list: load it, or migrate the current S.car into a new list.
   loadSavedCars();
-  S.pinSalt = d.pinSalt || '';
-  S.pinHash = d.pinHash || '';
+  if (S.car) { S.car.cid = String(S.car.cid || S.car.channelId || '').toLowerCase(); S.car.channelId = S.car.cid; }
+  const v = secretVault();
+  const legacyPinSalt = d.pinSalt || '';
+  const legacyPinHash = d.pinHash || '';
+  if (v) {
+    S.pinSalt = v.get(VAULT_PIN_SALT) || '';
+    S.pinHash = v.get(VAULT_PIN_HASH) || '';
+    if ((!S.pinSalt && legacyPinSalt) || (!S.pinHash && legacyPinHash)) {
+      vaultAdoptPin(S.pinSalt ? '' : legacyPinSalt, S.pinHash ? '' : legacyPinHash);
+      S.pinSalt = v.get(VAULT_PIN_SALT) || legacyPinSalt;
+      S.pinHash = v.get(VAULT_PIN_HASH) || legacyPinHash;
+    }
+  } else {
+    S.pinSalt = legacyPinSalt;
+    S.pinHash = legacyPinHash;
+  }
+  if (d.demoBackup && d.demoBackup.car) {
+    if (!isV4CarMeta(d.demoBackup.car)) S.demoBackup = null;
+    else vaultMergeCar(d.demoBackup.car);
+  }
   // Legacy builds stored only pinHash: default false, never lock on hash alone.
   S.pinLock = d.pinLock === true;
   S.settings = { ...safeClone(DEFAULT_SETTINGS), ...(d.settings || {}) };
@@ -452,10 +688,88 @@ function load() {
   S.lastPayloadTs = d.lastPayloadTs || 0;
   if (typeof clearSignalInertia === 'function') clearSignalInertia();
   S.transfer = d.transfer || null;
-  S.demoBackup = d.demoBackup || null;
+  S.demoBackup = (d.demoBackup && d.demoBackup.car && !isV4CarMeta(d.demoBackup.car)) ? null : (d.demoBackup || null);
   if (S.car?.demo) S.demoPin = '123456';
   // No local accounts/login/register: an unpaired app goes straight to pairing.
   S.screen = S.car ? 'home' : 'pair';
+  // 5.71: if the legacy profile still carried plaintext secrets/PIN fields,
+  // they were migrated into the vault above: rewrite APP_KEY right now so the
+  // old localStorage record no longer contains them (leveldb is cleaned on the
+  // very first launch after the update, not only after the first save()).
+  purgeLegacyPhoneSecrets();
+  const vv = secretVault();
+  const hadLegacyData = !!(d && (S.legacyProfileV3 || d.pinSalt || d.pinHash
+    || (d.car && LEGACY_CAR_FIELDS.some(f => d.car[f] != null))
+    || (d.car && Object.keys(carVaultRecord(d.car)).length > 0)));
+  if (vv && hadLegacyData) {
+    try { save(); } catch {}
+  }
+}
+
+/* 5.71: async PWA vault hydration (no-op in the native APK: synchronous
+   Keystore bridge). Called before the first connect and re-merges secrets
+   into S.car/S.cars; if the vault lost a car's secrets the car is dropped and
+   the app asks to pair again instead of showing a broken "paired" profile. */
+let __secretVaultReady = null;
+
+function applyVaultToState() {
+  const v = secretVault();
+  if (!v) return;
+  try {
+    if (S.car) vaultMergeCar(S.car);
+    if (Array.isArray(S.cars)) for (const c of S.cars) vaultMergeCar(c);
+    if (S.demoBackup && S.demoBackup.car) vaultMergeCar(S.demoBackup.car);
+    const ps = v.get(VAULT_PIN_SALT) || '';
+    const ph = v.get(VAULT_PIN_HASH) || '';
+    if (ps) S.pinSalt = ps;
+    if (ph) S.pinHash = ph;
+  } catch {}
+  pruneCarsWithoutCredentials();
+  try { purgeLegacyVaultCars(); } catch {}
+  try { purgeLegacyPhoneSecrets(); } catch {}
+}
+
+function pruneCarsWithoutCredentials() {
+  // v4: a car is usable only with cid+epoch metadata AND the vault-held ck
+  // (32 random bytes, 64 hex). No VIN/code/key fallback.
+  const usable = (c) => !!(c && typeof c === 'object' && !c.demo
+    && isV4CarMeta(c) && isV4ChannelKey(String(c.channelKey || '').toLowerCase()));
+  let dropped = false;
+  if (Array.isArray(S.cars)) {
+    const before = S.cars.length;
+    S.cars = S.cars.filter(usable);
+    if (S.cars.length !== before) dropped = true;
+  }
+  if (S.car && !S.car.demo && !usable(S.car)) {
+    S.car = null;
+    dropped = true;
+    S.legacyProfileV3 = true;
+    try { if (S.screen !== 'pair') navigate('pair'); } catch {}
+  }
+  if (dropped) {
+    try { persistCarsList(); } catch {}
+    try { purgeLegacyVaultCars(); } catch {}
+  }
+}
+
+function ensureSecretVaultReady() {
+  if (__secretVaultReady) return __secretVaultReady;
+  const v = secretVault();
+  if (!v || typeof v.hydrate !== 'function') {
+    __secretVaultReady = Promise.resolve(true);
+    return __secretVaultReady;
+  }
+  __secretVaultReady = Promise.resolve()
+    .then(() => v.hydrate())
+    .then((res) => {
+      try {
+        if (res && res.ok === false) __ccLogApp('vault', 'hydrate_failed', { error: String(res.error || '') });
+      } catch {}
+      applyVaultToState();
+      return true;
+    })
+    .catch(() => { applyVaultToState(); return true; });
+  return __secretVaultReady;
 }
 
 function applyTheme() {
@@ -2039,7 +2353,6 @@ function makeManager(mode) {
     mode: mode || S.car?.transport || S.settings.mode || 'auto',
     mqtt: { ...S.settings.mqtt },
     autoBrokerSelect: autoBrokerSelectEnabled(),
-    bleKey: S.car?.bleKey || '',
     // Device identity signed into the BLE envelope (did/dn): the HU trust store
     // then recognizes this phone instead of treating every reconnect as new.
     deviceDid: rollingDeviceId(),
@@ -2203,7 +2516,7 @@ function makeManager(mode) {
   try {
     __ccLogApp('transport', 'manager_create', {
       mode: cfg.mode, demo: cfg.demo, auto_broker_select: cfg.autoBrokerSelect,
-      has_ble_key: !!cfg.bleKey, mqtt_url: cfg.mqtt?.url || '', mqtt_prefix: cfg.mqtt?.prefix || '',
+      v4_channel: isV4CarMeta(S.car), mqtt_url: cfg.mqtt?.url || '', mqtt_prefix: cfg.mqtt?.prefix || '',
     });
   } catch { /* logging only */ }
   return __mgr;
@@ -2216,6 +2529,10 @@ async function connectCar(mode, opts = {}) {
   const gen = ++connectGen;
   const stale = () => gen !== connectGen;
   const startedConnectAt = Date.now();
+  // 5.71: in the PWA secrets arrive asynchronously from the encrypted vault;
+  // never connect (or derive keys) before they are merged into S.car.
+  if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady();
+  if (stale()) return false;
   try { __ccLogApp('transport', 'connect_begin', { mode: mode || S.settings.mode || 'auto', has_car: !!S.car, demo: !!S.car?.demo, auto_connect: !!S.settings.autoConnect, gen, quiet: !!opts.quiet }); } catch { /* logging only */ }
   if (!S.car) { navigate('settings'); toast('Сначала создайте подключение в настройках', 'warn'); return false; }
   if (S.car.demo || mode === 'demo') {
@@ -2226,7 +2543,7 @@ async function connectCar(mode, opts = {}) {
   setTransportStatus('connecting', '');
   updateStatusPill();
   try {
-    // Close the previous manager FIRST: a deriveChannel failure must not leave
+    // Close the previous manager FIRST: a missing v4 keyset must not leave
     // the old transport alive while the UI/car already points at the new one.
     if (manager) {
       const old = manager;
@@ -2234,11 +2551,15 @@ async function connectCar(mode, opts = {}) {
       if (stale()) return false;
       if (manager === old) manager = null;
     }
-    if (!S.car.demo && S.car.vin && S.car.secret && (!S.car.channelId || !S.car.channelKey)) {
-      const derived = await deriveChannel(S.car.vin, S.car.secret);
-      if (stale()) return false;
-      S.car.channelId = derived.channelId;
-      S.car.channelKey = derived.keyHex;
+    if (!S.car.demo) {
+      // v4: the channel is ready only with cid+epoch and the vault-held random
+      // channelKey (ck). No VIN/code derivation, no fallback to old keys.
+      S.car.cid = String(S.car.cid || S.car.channelId || '').toLowerCase();
+      S.car.channelId = S.car.cid;
+      S.car.channelKey = String(S.car.channelKey || '').toLowerCase();
+      if (!isV4CarMeta(S.car) || !isV4ChannelKey(S.car.channelKey)) {
+        throw new Error('Канал v4 не готов: привяжите телефон заново (QR или код CH4-…)');
+      }
       save();
     }
     if (!S.car.demo && S.carState) {
@@ -2404,31 +2725,12 @@ function canAutoWake() {
 
 async function wakeViaHttp() {
   const car = S.car;
-  // The HU verifies HMACs with the RAW 32 bytes of a 64-hex sign key, not with
-  // the hex text (transport.channelSig does the same for MQTT/HTTP commands).
-  // Non-hex keys keep the plain HMAC (short/test keys).
-  const signHex = (key, msg) => {
-    const k = String(key || '');
-    if (/^[0-9a-fA-F]{64}$/.test(k)) {
-      const kb = new Uint8Array(32);
-      for (let i = 0; i < 32; i++) kb[i] = parseInt(k.substr(i * 2, 2), 16);
-      return Array.from(hmacSha256Bytes(kb, msg)).map(b => b.toString(16).padStart(2, '0')).join('');
-    }
-    return hmacSha256Hex(k, msg);
-  };
   if (!car?.host || car.host === 'demo') return { ok: false, message: 'HTTP-адрес не задан' };
   const base = normBase(car.host, car.port || 8765);
-  // The main HU RemoteHttpServer has no /api/wake (404): wake is the wake_hu
-  // command on /cmd (companion also aliases /api/cmd). It authenticates with
-  // the pairing code (X-Pairing-Code or body.token); we never send an
-  // unauthenticated wake. ts/sig mirror the signed command shape.
-  const pairingCode = String(car.key || car.pairingCode || '').trim();
-  if (!pairingCode) {
-    return { ok: false, confirmed: false, pending: false, message: 'Нет кода сопряжения для HTTP-пробуждения ГУ' };
-  }
-  let signKey = '';
-  if (car.vin && car.secret) {
-    try { signKey = await getSignKeyHex(car.vin, car.secret); } catch { /* no sign key */ }
+  // v4: HTTP :8765 uses the X-Chan-* AEAD envelope (HKDF keys from ck);
+  // there is no VIN/password/signKey channel in v4.
+  if (!isV4CarMeta(car) || !isV4ChannelKey(String(car.channelKey || '').toLowerCase())) {
+    return { ok: false, confirmed: false, pending: false, message: 'Для HTTP-пробуждения нужна привязка v4' };
   }
   // 5.52: wake_hu is NOT exempt from rolling/confirm on HU 1.67.59. Attach the
   // rolling token and (when confirm is on) the nonce; an echo is confirmed via
@@ -2472,24 +2774,23 @@ async function wakeViaHttp() {
   // HTTP canonical ts is SECONDS: HU Crypto.verify compares X-TS and the body
   // ts against System.currentTimeMillis()/1000 with a 30 s TTL.
   const buildPayload = (rid, cmd, action, params) => ({
+    v: 4, cid: String(car.cid || '').toLowerCase(), e: Number(car.epoch),
     req_id: rid, cmd, action, params,
-    channel_id: car.channelId || '', token: pairingCode,
     ts: Math.floor(Date.now() / 1000),
   });
   const postCmd = async (payload, budgetMs) => {
-    const ts = payload.ts;
-    if (signKey) payload.sig = signHex(signKey, `${payload.req_id}|${payload.cmd}|${ts}`);
-    const body = JSON.stringify(payload);
-    const headers = { 'Content-Type': 'application/json', 'X-Pairing-Code': pairingCode, 'X-TS': String(ts) };
-    if (car.deviceSecret) headers['X-Device-Secret'] = car.deviceSecret;
-    if (car.channelId) headers['X-Channel-Code'] = car.channelId;
-    if (signKey) headers['X-Channel-Signature'] = signHex(signKey, body);
     let lastStatus = 0;
     let lastError = '';
-    for (const path of ['/api/cmd', '/cmd']) {
+    for (const path of ['/v4/cmd']) {
       const url = base + path;
       let status = 0;
       let json = null;
+      let headers, body;
+      try {
+        // Fresh nonce/ts/envelope per request: AAD binds method + exact path.
+        headers = await httpEnvelopeHeaders(car, 'POST', path, payload);
+      } catch (e) { lastError = String(e?.message || e); break; }
+      body = '{}';
       if (useNative) {
         // APK: plain fetch() is dead here (mixed content + request intercept).
         // Use the same native HTTP bridge as the transport for a local HU.
@@ -2525,7 +2826,7 @@ async function wakeViaHttp() {
     return {
       ok: false, confirmed: false, pending: false,
       message: (rr.status === 403 || rr.status === 401)
-        ? 'ГУ отклонил HTTP-пробуждение: неверный код сопряжения'
+        ? 'ГУ отклонил HTTP-пробуждение: проверьте привязку v4'
         : (rr.error ? 'HTTP-сервер ГУ: ' + rr.error : 'HTTP-сервер ГУ не отвечает'),
     };
   }
@@ -2587,7 +2888,9 @@ async function wakeViaHttp() {
 
 async function wakeViaMqtt() {
   const car = S.car;
-  if (!car?.channelId) return { ok: false, message: 'Сначала создайте код канала' };
+  if (!isV4CarMeta(car) || !isV4ChannelKey(String(car.channelKey || '').toLowerCase())) {
+    return { ok: false, message: 'Канал v4 не готов: привяжите телефон заново' };
+  }
   let t = null;
   const reqId = uid();
   try {
@@ -6049,34 +6352,35 @@ async function exitDemo() {
 /* ================= pairing ================= */
 function screenPair() {
   const car = S.car;
+  const legacyNote = S.legacyProfileV3
+    ? '<div class="auth-note" style="margin-bottom:12px;border-color:var(--warn,#f59e0b)">Профиль старого формата (v3) больше не поддерживается. Секреты удалены — привяжите телефон заново по QR или коду CH4-… с экрана ГУ.</div>'
+    : '';
   return `<div class="auth-wrap" style="max-width:560px">
-    <div class="auth-logo"><img src="assets/icon-512.png" alt=""><div class="name">ChanONE</div><h1>Привязка к автомобилю</h1><p>QR с экрана ГУ · Bluetooth, Wi-Fi и MQTT</p></div>
-    ${car ? `<div class="card" style="margin-bottom:12px"><div class="row"><div class="ico" style="width:42px;height:42px;border-radius:14px;background:var(--accent-soft);color:var(--accent-text);display:grid;place-items:center">${icon('car')}</div><div class="spacer"><div class="bold">${esc(car.name)}</div><div class="small muted">${esc(car.id)} · ${esc(car.host || 'MQTT')}</div></div><span class="chip ok">Привязан</span></div></div>` : ''}
+    <div class="auth-logo"><img src="assets/icon-512.png" alt=""><div class="name">ChanONE</div><h1>Привязка к автомобилю</h1><p>Протокол v4 · QR с экрана ГУ · Bluetooth, Wi-Fi и MQTT</p></div>
+    ${legacyNote}
+    ${car ? `<div class="card" style="margin-bottom:12px"><div class="row"><div class="ico" style="width:42px;height:42px;border-radius:14px;background:var(--accent-soft);color:var(--accent-text);display:grid;place-items:center">${icon('car')}</div><div class="spacer"><div class="bold">${esc(car.name)}</div><div class="small muted">${esc(car.cid ? ('канал ' + car.cid.slice(0, 10) + '…') : (car.id || ''))}</div></div><span class="chip ok">Привязан</span></div></div>` : ''}
     <div class="card" style="text-align:center">
       <div style="width:86px;height:86px;border-radius:26px;background:var(--accent-soft);color:var(--accent-text);display:grid;place-items:center;margin:0 auto 12px">${icon('qr')}</div>
       <div class="card-title">QR-код с экрана ГУ</div>
-      <div class="card-sub">Changan Connect → «QR-код для привязки телефона»</div>
+      <div class="card-sub">ГУ → «Привязать телефон» → QR. Код действует 120 секунд и только один раз.</div>
       <button class="btn primary block lg" data-action="pair:scan" style="margin-top:16px">${icon('camera')} Сканировать QR</button>
       <label class="btn block" style="margin-top:8px">${icon('download')} Из фото<input type="file" id="qr-file" accept="image/*" capture="environment" class="hide"></label>
     </div>
     <div class="card" style="margin-top:12px">
-      <div class="card-title">Ввести вручную</div>
-      <div class="card-sub">VIN и пароль — для MQTT; хост и код — для Wi-Fi/BLE</div>
+      <div class="card-title">Ввести код вручную</div>
+      <div class="card-sub">Код CH4-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X с экрана ГУ (без VIN и пароля)</div>
       <div class="grid" style="gap:10px;margin-top:12px">
-        <div class="field"><label>ID автомобиля</label><input class="input" id="pair-id" value="${esc(car?.id || '')}" placeholder="CS75PLUS-..."></div>
-        <div class="field"><label>VIN</label><input class="input" id="pair-vin" value="${esc(car?.vin || '')}" placeholder="17 символов VIN"></div>
-        <div class="field"><label>Пароль канала</label><input class="input" id="pair-secret" type="password" value="${esc(car?.secret || '')}" placeholder="пароль из ГУ"></div>
-        <div class="field"><label>Хост / IP ГУ</label><input class="input" id="pair-host" value="${esc(car?.host || '')}" placeholder="192.168.43.1 (для Wi-Fi)"></div>
-        <div class="field-row">
-          <div class="field"><label>Порт HTTP</label><input class="input" id="pair-port" inputmode="numeric" value="${esc(car?.port || 8765)}"></div>
-          <div class="field"><label>Код привязки</label><input class="input" id="pair-key" value="${esc(car?.key || '')}" placeholder="из QR"></div>
-        </div>
-        <div class="field"><label>BLE-ключ</label><input class="input" id="pair-ble" value="${esc(car?.bleKey || '')}" placeholder="если известен"></div>
-        <div class="field"><label>Название</label><input class="input" id="pair-name" value="${esc(car?.name || 'Changan CS75 Plus')}"></div>
+        <div class="field"><label>Код привязки</label><input class="input" id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="CH4-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X"></div>
+        <div class="field"><label>Имя телефона (увидите на ГУ)</label><input class="input" id="pair-name" value="ChanONE" placeholder="Например, Pixel 9"></div>
+        <div class="field"><label>VIN (необязательно, для лицензии)</label><input class="input" id="pair-vin" value="${esc(car?.vin || '')}" placeholder="17 символов A-Z 0-9"></div>
+        <div class="field"><label>Хост / IP ГУ (необязательно, для Wi-Fi)</label><input class="input" id="pair-host" value="" placeholder="192.168.43.1"></div>
+        <div class="field"><label>Порт HTTP</label><input class="input" id="pair-port" inputmode="numeric" value="8765"></div>
       </div>
-      <button class="btn primary block" data-action="pair:manual" style="margin-top:14px">${icon('link')} Привязать и подключиться</button>
+      <button class="btn primary block" data-action="pair:manual" style="margin-top:14px">${icon('key')} Активировать</button>
+      <button class="btn soft block" data-action="activate:hu" style="margin-top:8px">${icon('shield')} Активация ГУ через телефон</button>
+      <div class="small muted" id="pair-v4-status" style="margin-top:10px"></div>
     </div>
-    <div class="auth-note">После привязки подключение запускается автоматически по всем доступным каналам. Детали — в «Руководстве».</div>
+    <div class="auth-note">После сканирования/ввода сверьте код SAS на телефоне и на экране ГУ и нажмите «Подключить» на ГУ. Ключ канала передаётся только в зашифрованном виде.</div>
   </div>`;
 }
 
@@ -6086,24 +6390,44 @@ function validVin(vin) {
   return !v || /^[A-Z0-9]{17}$/.test(v);
 }
 
+/* v4 manual code form: only the one-time CH4-... code (+ optional metadata). */
 function pairingFromForm() {
-  const id = ($('#pair-id')?.value || '').trim();
+  const code = ($('#pair-code')?.value || '').trim();
+  const name = ($('#pair-name')?.value || '').trim() || 'ChanONE';
+  const vin = ($('#pair-vin')?.value || '').trim().toUpperCase();
   const hostIn = ($('#pair-host')?.value || '').trim();
   const portIn = Number($('#pair-port')?.value || 8765);
-  const key = ($('#pair-key')?.value || '').trim();
-  const bleKey = ($('#pair-ble')?.value || '').trim();
-  const name = ($('#pair-name')?.value || '').trim() || 'Changan CS75 Plus';
-  const vin = ($('#pair-vin')?.value || '').trim().toUpperCase();
-  const secret = $('#pair-secret')?.value || '';
-  if (!id && !vin) { toast('Введите ID автомобиля или VIN', 'bad'); return null; }
+  if (!code) { toast('Введите код CH4-… с экрана ГУ', 'bad'); return null; }
   if (vin && !validVin(vin)) { toast('VIN: 17 символов A-Z 0-9 или оставьте поле пустым', 'bad'); return null; }
-  if (!key && !secret) { toast('Введите код привязки или пароль канала', 'bad'); return null; }
+  let p;
+  try {
+    p = parsePairing(code);
+  } catch (e) {
+    toast(e?.message || 'Некорректный код привязки', 'bad');
+    return null;
+  }
   const { host, port } = splitHostPort(hostIn, portIn);
-  return {
-    id: id || ('CAR-' + vin.slice(-6)),
-    host, port, key, bleKey, name, vin, secret,
-    transport: 'auto',
-  };
+  p.host = host;
+  p.port = Number.isFinite(port) && port > 0 ? port : 8765;
+  p.name = name;
+  p.vin = vin;
+  p.manual = true;
+  return p;
+}
+
+/** Human-readable phone name shown on the HU owner screen (SAS/name confirm). */
+function phoneDisplayName() {
+  try {
+    const ua = String(navigator.userAgent || '');
+    if (/iPhone|iPad|iPod/i.test(ua)) return 'iPhone (ChanONE)';
+    if (/Android/i.test(ua)) return 'Android (ChanONE)';
+  } catch {}
+  return 'Телефон ChanONE';
+}
+
+function setPairStatus(text) {
+  const el = (typeof document !== 'undefined') ? document.getElementById('pair-v4-status') : null;
+  if (el) el.textContent = String(text || '');
 }
 
 const ROLLING_STATE_KEY = 'changan.rolling.v1';
@@ -6310,7 +6634,7 @@ async function removeSavedCar(key) {
   if (!ok) { openCarsModal(); return false; }
   const at = S.cars.findIndex(x => sameSavedCar(x, c));
   if (at >= 0) S.cars.splice(at, 1);
-  storeSet(CARS_KEY, S.cars);
+  persistCarsList();
   save();
   render();
   toast('Автомобиль удалён', 'ok');
@@ -6319,75 +6643,132 @@ async function removeSavedCar(key) {
 }
 
 /**
- * Applies QR/manual pairing atomically and starts connection over every
- * available channel (BLE + local HTTP + MQTT, concurrently in TransportManager
- * auto mode). PIN (if enabled) stays an app-entry overlay; connection starts
- * in the background as required.
+ * v4 pairing flow: pair_hello/challenge/confirm/transfer/ack/done over MQTT
+ * (all usable brokers in parallel) or local HTTP when a HU host is given.
+ * Shows the SAS on the phone; the owner confirms on the HU screen; the new
+ * ck/cid/epoch arrive only inside the AEAD transfer and are stored in vault.
+ */
+async function runV4Pairing(p) {
+  if (!p || p.v !== 4) { toast('Нужна привязка v4 (QR или код CH4-… с экрана ГУ)', 'bad'); return false; }
+  const gen = ++qrApplyGen;
+  if (p.manual) {
+    setPairStatus('Поиск ГУ на брокерах (pair_probe)…');
+    toast('Ищем ГУ…', 'info');
+  } else {
+    const remain = Number(p.expMs) - Date.now();
+    if (!(remain > 0)) { toast('Срок действия QR истёк — обновите QR на ГУ', 'bad'); return false; }
+    setPairStatus('Отправка pair_hello…');
+  }
+  let res;
+  try {
+    const client = new V4PairingClient({
+      prefix: S.settings?.mqtt?.prefix || 'changan',
+      host: p.host || '',
+      port: p.port || 8765,
+      brokers: Array.isArray(p.brokers) && p.brokers.length ? p.brokers : undefined,
+    });
+    res = await client.pair({
+      ticket: p,
+      phoneName: p.name || phoneDisplayName(),
+      onProgress: (stage, data = {}) => {
+        if (gen !== qrApplyGen) return;
+        if (stage === 'probe') setPairStatus('Ждём ответ ГУ (pair_announce)…');
+        else if (stage === 'announce') setPairStatus('ГУ найден (' + (data.huName || 'Changan') + '), отправляем hello…');
+        else if (stage === 'hello') setPairStatus('Ожидание подтверждения ключа от ГУ…');
+        else if (stage === 'challenge') {
+          setPairStatus('Код сверки: ' + data.sas + '. Сверьте с экраном ГУ и нажмите «Подключить» на ГУ.');
+          toast('Код сверки: ' + data.sas + ' — сверьте с экраном ГУ', 'ok');
+        } else if (stage === 'confirmed') setPairStatus('Код ' + (data.sas || '') + ' подтверждён. Нажмите «Подключить» на экране ГУ (ожидание до 2 мин)…');
+        else if (stage === 'transfer') setPairStatus('Ключ канала получен, сохраняем…');
+        else if (stage === 'done') setPairStatus('Привязка завершена');
+      },
+    });
+  } catch (e) {
+    if (gen !== qrApplyGen) return false;
+    setPairStatus('');
+    toast(e?.message || 'Привязка v4 не завершена', 'bad');
+    return false;
+  }
+  if (gen !== qrApplyGen) return false;
+  if (!res || res.ok !== true || !res.cid || !res.channelKey || !res.epoch) {
+    toast('Привязка v4 не завершена: нет ключа канала', 'bad');
+    return false;
+  }
+  const prov = applyQrProvisioning(p);
+  if (prov.noBrokerSync) p.noBrokerSync = true;
+  else if (prov.brokers > 0) p.noBrokerSync = false;
+  else p.keepBrokerSyncPause = true;
+  for (const w of prov.warnings) toast(w, 'warn');
+  return applyPairing({
+    v: 4,
+    cid: res.cid,
+    epoch: res.epoch,
+    channelKey: res.channelKey,
+    name: res.huName || p.name || 'Changan CS75 Plus',
+    vin: p.vin || '',
+    host: p.host || '',
+    port: p.port || 8765,
+    noBrokerSync: p.noBrokerSync,
+    keepBrokerSyncPause: p.keepBrokerSyncPause,
+  }, gen);
+}
+
+/**
+ * Applies a COMPLETED v4 pairing (cid/epoch/channelKey from pair_transfer)
+ * atomically and starts connection over every available channel. No v3
+ * QR/code/secret is accepted here: p.v must be 4.
  */
 async function applyPairing(p, generation = null) {
-  const { host, port } = splitHostPort(p.host, p.port);
+  if (!p || Number(p.v) !== 4) { toast('Нужна привязка v4 (QR или код CH4-…)', 'bad'); return false; }
+  const cid = String(p.cid || '').toLowerCase();
+  const epoch = Number(p.epoch);
+  const channelKey = String(p.channelKey || '').toLowerCase();
+  if (!/^c4[0-9a-f]{32}$/.test(cid) || !Number.isInteger(epoch) || epoch < 1 || !isV4ChannelKey(channelKey)) {
+    toast('Некорректные данные привязки v4', 'bad');
+    return false;
+  }
+  const { host, port } = splitHostPort(p.host || '', p.port || 8765);
   const vin = String(p.vin || '').trim().toUpperCase();
   if (vin && !validVin(vin)) { toast('VIN: 17 символов A-Z 0-9 или оставьте поле пустым', 'bad'); return false; }
-  // Pairing replaces the channel: invalidate an in-flight connectCar before
-  // its awaits can resume against the new manager/car.
   connectGen++;
-  const key = String(p.key || p.secret || '').trim();
-  // On the HU the pairing code IS the channel password. New v2 QR carries pw
-  // explicitly; legacy QR with VIN+key also works as a full MQTT/E2E channel.
-  const secret = String(p.secret || (vin ? key : '')).trim();
   const next = {
-    id: p.id || ('CAR-' + vin.slice(-6)),
+    v: 4,
+    id: 'CAR-' + cid.slice(-6).toUpperCase(),
     name: p.name || 'Changan CS75 Plus',
     model: p.name || 'CS75 Plus 4gen',
     vin,
-    secret,
-    host,
-    port,
-    key,
-    bleKey: p.bleKey || secret || key,
+    cid,
+    channelId: cid,
+    epoch,
+    channelKey,
+    host: host || '',
+    port: Number.isFinite(Number(port)) && Number(port) > 0 ? Number(port) : 8765,
     demo: false,
     transport: 'auto',
   };
   const prev = S.car && !S.car.demo ? S.car : null;
   const sameCar = sameCarIdentity(prev, next);
-  // Never keep the old manager alive while S.car already points at the new car.
   if (typeof manager !== 'undefined' && manager) {
     try { await manager.disconnect(); } catch {}
     manager = null;
   }
-  // A newer QR scan superseded this one while we awaited the disconnect.
   if (generation != null && generation !== qrApplyGen) return false;
-  // A pairing with no previous car (after logout/unbind, or an old profile
-  // that only kept rolling storage) must not inherit an old rolling epoch or
-  // device slot: the HU would raise its epoch floor and block the next renew.
-  // Reset rolling on a different VIN OR a changed channel secret (same rule as
-  // saveSettings): a new password means a new channel, the old slot/epoch no
-  // longer applies on the HU (PH5-06).
-  const prevSecret = String(prev?.secret || '');
-  const nextChannelChanged = !prev || !sameCar || prevSecret !== secret;
-  if (nextChannelChanged) {
+  // New cid = new channel: old live state and rolling epoch belong to it.
+  if (!prev || !sameCar) {
     resetCarSessionState();
     resetRollingForNewCar();
   }
-  // Same VIN+id re-pair (code rotation/new brokers) keeps user extras such as
-  // simNumber/bleDeviceAddress. A different car starts clean.
   const keep = prev && sameCar ? { ...prev } : {};
+  for (const f of LEGACY_CAR_FIELDS) { try { delete keep[f]; } catch {} }
   const pausedBefore = prev?.noBrokerSync === true;
-  // Broker-sync pause after a trimmed QR: keep it while the QR says nothing
-  // about brokers only for the SAME car (a different VIN must not inherit a
-  // silent pause); clear it on a full list or an explicit manual pairing.
   if (p.noBrokerSync === true) next.noBrokerSync = true;
   else if (p.noBrokerSync === false) delete keep.noBrokerSync;
   else if (p.keepBrokerSyncPause === true && pausedBefore && sameCar) next.noBrokerSync = true;
   else delete keep.noBrokerSync;
-  // Rotated VIN/secret invalidates the derived channel credentials: drop them
-  // so connectCar derives a fresh channelId/channelKey.
-  if (!sameCar || String(keep.secret || '') !== secret || String(keep.vin || '').toUpperCase() !== vin) {
-    delete keep.channelId;
-    delete keep.channelKey;
-  }
   S.car = { ...keep, ...next };
   S.demo = false;
+  S.legacyProfileV3 = false;
+  try { S.screen = 'pair'; if (typeof closeModal === 'function') closeModal(); } catch {}
   save();
   navigate('home');
   try {
@@ -6477,70 +6858,54 @@ async function scanImage(file) {
 }
 
 async function handleQrText(text) {
+  let p;
   try {
-    const p = parsePairing(text);
-    // Validate BEFORE touching the live manager/state or bumping qrApplyGen:
-    // a malformed QR must not disconnect a working car, import brokers or
-    // cancel a previous valid scan.
-    const vinCheck = String(p.vin || '').trim().toUpperCase();
-    if (!validVin(vinCheck)) { toast('VIN: 17 символов A-Z 0-9', 'bad'); return; }
-    const qrPort = Number(p.port);
-    if (!Number.isFinite(qrPort) || qrPort < 1 || qrPort > 65535) { toast('Порт ГУ: 1–65535', 'bad'); return; }
-    if (p.host && /[\s\x00-\x1f]/.test(String(p.host))) { toast('Адрес ГУ содержит недопустимые символы', 'bad'); return; }
-    // Broken/inconsistent broker marker: the pairing fields alone may still be
-    // valid, but a garbage `bt` means the QR is corrupt. Reject it BEFORE the
-    // disconnect/provisioning so a live manager/state/broker list stays intact.
-    if (p.brokersTotalInvalid
-        || (p.brokersTotalPresent && Array.isArray(p.brokers) && p.brokers.length && p.brokersTotal < p.brokers.length)) {
-      toast('Маркер списка брокеров в QR некорректен: список не применён', 'bad');
-      return;
-    }
-    // Latest scan wins: both scans may await the same disconnect, and the
-    // slower one must not provision/apply/connect after a newer one started.
-    const gen = ++qrApplyGen;
-    connectGen++; // the manager is disconnected below: invalidate old connects
-    $('#pair-id') && ($('#pair-id').value = p.id);
-    $('#pair-vin') && ($('#pair-vin').value = p.vin || '');
-    $('#pair-secret') && ($('#pair-secret').value = p.secret || '');
-    $('#pair-host') && ($('#pair-host').value = p.host);
-    $('#pair-port') && ($('#pair-port').value = p.port);
-    $('#pair-key') && ($('#pair-key').value = p.key);
-    $('#pair-ble') && ($('#pair-ble').value = p.bleKey || '');
-    $('#pair-name') && ($('#pair-name').value = p.name);
-    // QR scan is an explicit user action: always apply it (first pairing and
-    // re-scan). Old transport goes down BEFORE provisioning: broker_sync must
-    // never be pushed to the previous HU, and the old manager must not stay
-    // alive with the new S.car.
-    if (typeof manager !== 'undefined' && manager) {
-      try { await manager.disconnect(); } catch {}
-      manager = null;
-    }
-    if (gen !== qrApplyGen) return;
-    const prov = applyQrProvisioning(p);
-    // What applyPairing should do with the persistent pause flag: set it for a
-    // trimmed/broken list, clear only after a full list, keep it when this QR
-    // carries no broker information at all.
-    if (prov.noBrokerSync) p.noBrokerSync = true;
-    else if (prov.brokers > 0) p.noBrokerSync = false;
-    else p.keepBrokerSyncPause = true;
-    for (const w of prov.warnings) toast(w, 'warn');
-    const extra = [];
-    if (prov.brokers) extra.push('брокеров: ' + prov.brokers);
-    if (prov.feed) extra.push('фид: ' + prov.feed);
-    toast('QR распознан: ' + p.id + (extra.length ? ' (' + extra.join(', ') + ')' : '') + ' — подключаюсь…', 'ok');
-    await applyPairing(p, gen);
-    if (gen !== qrApplyGen) return;
-    if (prov.feed) {
-      try {
-        const pr = requestBrokerFeedRefresh({ force: true });
-        if (pr && typeof pr.then === 'function') pr.then(r => {
-          if (r && r.applied === true) toast('Брокеры обновлены из подписанного фида (v' + r.version + ')', 'ok');
-        }).catch(() => {});
-      } catch {}
-    }
+    p = parsePairing(text);
   } catch (e) {
-    toast(e.message, 'bad');
+    toast(e.message || 'Некорректный QR привязки', 'bad');
+    return;
   }
+  if (!p || p.v !== 4) { toast('Нужен QR привязки v4 с экрана ГУ', 'bad'); return; }
+  if (p.manual) { handleManualPair(); return; }
+  const qrPort = Number(p.port);
+  if (!Number.isFinite(qrPort) || qrPort < 1 || qrPort > 65535) { toast('Порт ГУ: 1–65535', 'bad'); return; }
+  if (p.host && /[\s\x00-\x1f]/.test(String(p.host))) { toast('Адрес ГУ содержит недопустимые символы', 'bad'); return; }
+  if (!(Number(p.expMs) > Date.now())) { toast('Срок действия QR истёк — обновите QR на ГУ', 'bad'); return; }
+  // Broken/inconsistent broker marker: reject BEFORE disconnecting/provisioning
+  // so a live manager/state/broker list stays intact.
+  if (p.brokersTotalInvalid
+      || (p.brokersTotalPresent && Array.isArray(p.brokers) && p.brokers.length && p.brokersTotal < p.brokers.length)) {
+    toast('Маркер списка брокеров в QR некорректен: список не применён', 'bad');
+    return;
+  }
+  $('#pair-vin') && ($('#pair-vin').value = p.vin || '');
+  $('#pair-name') && ($('#pair-name').value = p.name || 'ChanONE');
+  // Old transport goes down BEFORE the handshake: broker_sync must never be
+  // pushed to the previous HU while the new pairing is in progress.
+  if (typeof manager !== 'undefined' && manager) {
+    try { await manager.disconnect(); } catch {}
+    manager = null;
+  }
+  setPairStatus('QR распознан, отправляем pair_hello…');
+  const ok = await runV4Pairing(p);
+  if (ok && Array.isArray(p.feedUrls) && p.feedUrls.length) {
+    try {
+      const pr = requestBrokerFeedRefresh({ force: true });
+      if (pr && typeof pr.then === 'function') pr.then(r => {
+        if (r && r.applied === true) toast('Брокеры обновлены из подписанного фида (v' + r.version + ')', 'ok');
+      }).catch(() => {});
+    } catch {}
+  }
+}
+
+async function handleManualPair() {
+  const p = pairingFromForm();
+  if (!p) return false;
+  if (typeof manager !== 'undefined' && manager) {
+    try { await manager.disconnect(); } catch {}
+    manager = null;
+  }
+  return runV4Pairing(p);
 }
 
 /* ================= bluetooth key ================= */
@@ -7312,7 +7677,7 @@ async function unlockWithChannelSecret(pass) {
     return false;
   }
   if (!secret) {
-    S.lockForgotError = 'Пароль канала не задан на этом устройстве';
+    S.lockForgotError = 'В протоколе v4 пароль канала не хранится на телефоне. Забыли PIN — очистите данные приложения ChanONE и привяжите телефон заново.';
     renderLockOverlay();
     return false;
   }
@@ -10105,26 +10470,39 @@ async function applyHoldMode(mode) {
   return res;
 }
 
-/* ================= license (5.47: phone gate removed) ================= */
+/* ================= license (5.72 v4: no legacy phone license code) =================
+ * The phone stores/verifies no legacy license codes anymore: only the v4
+ * channel pairing (QR/CH4 code + SAS confirm on HU) remains. The HU checks its
+ * own license and replies license_required/invalid when inactive. */
 function licenseNativeHost() {
   try {
-    return typeof window !== 'undefined' && !!(window.AndroidHttp || window.ChangBLE || window.AndroidNotify);
+    return typeof window !== 'undefined' && !!(window.AndroidHttp || window.ChangBLE || window.AndroidNotify || window.ChanVault);
   } catch { return false; }
 }
-/* 5.43: browser/PWA mode (no native bridges). */
+/* 5.72: browser/PWA mode (no native bridges); legacy ChanLicense removed. */
 function licenseWebMode() {
-  try {
-    if (licenseNativeHost()) return false;
-    if (typeof window !== 'undefined' && window.ChanLicense && typeof window.ChanLicense.isWebMode === 'function') {
-      return !!window.ChanLicense.isWebMode();
-    }
-    return true;
-  } catch { return false; }
+  try { return !licenseNativeHost(); } catch { return false; }
 }
-/* 5.47: the phone does not require a license/activation. The HU checks its
- * own license and replies with license_required/invalid when inactive. */
 function licenseCanRun(action) { return true; }
 function licenseCanRunUiAction(action) { return true; }
+
+/* Hook for the future "activate HU from phone" scenario (v4 pairing confirm /
+ * HU license activation). The screen shows the button; the hook is optional. */
+async function runHuActivationViaPhone() {
+  try {
+    const hook = (typeof window !== 'undefined' && window.HuActivationHook) || null;
+    if (hook && typeof hook.start === 'function') {
+      const r = await hook.start({ car: S.car || null });
+      toast(r?.message || (r?.ok === false ? 'Активация ГУ не завершена' : 'Активация ГУ выполнена'), r?.ok === false ? 'bad' : 'ok');
+      return r;
+    }
+  } catch (e) {
+    toast('Активация ГУ: ' + (e?.message || e), 'bad');
+    return { ok: false, error: String(e?.message || e) };
+  }
+  toast('Активация ГУ через телефон: сценарий зарезервирован (хук HuActivationHook). Привязка канала v4 уже выполнена.', 'info');
+  return { ok: false, pending: true, message: 'hook_not_configured' };
+}
 
 /* ================= more ================= */
 function screenMore() {
@@ -10422,7 +10800,7 @@ const MANUAL = [
   ["Руководство", "Руководство: эта памятка; разделы открываются как аккордеон, можно держать несколько открытыми."],
   ["Демо-режим", "Демо-режим: имитация автомобиля без связи; сетевые настройки, брокеры, защита и сброс подключения заблокированы. Выход — в «Ещё», демо-PIN 123456."],
   ["Расписание", "Расписание климата: пока не исполняется, экран недоступен; значения по умолчанию ни на что не влияют."],
-  ["О приложении", "О приложении: ChanONE, версия 5.70; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
+  ["О приложении", "О приложении: ChanONE, версия 5.72; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
   ["Режим связи с ГУ", "Режим связи с ГУ: «Авто» — ГУ бодра 24 ч от последнего подтверждённого автозапуска; если его не было — 24 ч от использования приложения, затем штатный сон. «Всегда на связи» — ГУ не спит. «Энергосбережение» — всегда штатный сон. Источник — только state ГУ; локально режим не сохраняется, команда hold_mode_set уходит на ГУ и ждёт подтверждения. В карточке коротко: «Авто · до 08:30», «Всегда на связи», «Энергосбережение»; «Нет данных ГУ» — нет свежего state или связи (устаревший/офлайн state показывается нейтрально); «ГУ не поддерживает режим» — старая прошивка ГУ. В демо и без поддержки ГУ кнопки недоступны."],
   ["Калибровка АКБ 12 В", "Калибровка АКБ 12 В: «T-Box (сырое)» — напряжение на входе KL30; «+ Клеммы (реальное)» — поправка по мультиметру (клеммы, 6–20 В, шаг 0,1 В, ±3 В), хранится только на телефоне и не меняет данные ГУ. Поправка применяется к показаниям на телефоне. Порог пробуждения T-Box (по умолчанию 11,9 В) сравнивается с напряжением на главном экране: ниже порога запрос к T-Box не отправляется; порог хранится на телефоне и передаётся в ГУ/облако без пересборки."],
   ["Безопасность команд", "Защита команд: E2E (AES-256-GCM) шифрует команды и состояние общим ключом канала — брокер видит только шифротекст; нужны WebCrypto (HTTPS/localhost) и ключ канала. Rolling-коды — одноразовые коды, каждая команда расходует один код, защита от повтора (replay); остаток виден в строке. Двухфазное подтверждение — команда выполняется после второго подтверждения, экспериментально и только если ГУ поддерживает. «Сбросить безопасность» снимает карантин брокеров и предупреждение о подлоге на телефоне и ГУ; «Сбросить rolling-коды» выключает коды, разблокирует устройство и сбрасывает локальные коды. Сброс — только если тревога ложная."],
@@ -10518,10 +10896,10 @@ function screenFeatures() {
 
 /* ================= settings ================= */
 function transportHint(mode) {
-  if (mode === 'http') return 'Wi-Fi: IP/порт ГУ + код привязки';
-  if (mode === 'ble') return 'Bluetooth: телефон рядом с ГУ';
-  if (mode === 'auto') return 'Авто: BLE + Wi-Fi + 4G/MQTT';
-  return '4G/MQTT: VIN, пароль канала, брокер';
+  if (mode === 'http') return 'Wi-Fi: IP/порт ГУ; ключ канала v4 (X-Chan-Env)';
+  if (mode === 'ble') return 'Bluetooth: телефон рядом с ГУ; ключи v4 BLE';
+  if (mode === 'auto') return 'Авто: BLE + Wi-Fi + 4G/MQTT (канал v4)';
+  return '4G/MQTT: канал v4 (cid/epoch), брокер';
 }
 
 function screenSettings() {
@@ -10552,15 +10930,14 @@ function screenSettings() {
 
     <div class="card" style="margin-top:12px">
       <div class="card-title">Автомобиль и канал</div>
-      <div class="field" style="margin-top:12px"><label>VIN</label><input class="input" id="set-vin" ${demoLock ? 'disabled' : ''} value="${esc(car.vin || '')}" placeholder="17 символов VIN"></div>
-      <div class="field" style="margin-top:10px"><label>Пароль канала</label><input class="input" type="password" autocomplete="off" id="set-secret" ${demoLock ? 'disabled' : ''} value="${esc(car.secret || '')}" placeholder="как на ГУ"></div>
-      <div class="field" style="margin-top:10px"><label>BLE-ключ</label><input class="input" type="password" autocomplete="off" id="set-ble" ${demoLock ? 'disabled' : ''} value="${esc(car.bleKey || '')}" placeholder="необязательно: ключ выводится из канала (HKDF)"></div>
+      <div class="field" style="margin-top:12px"><label>VIN (для лицензии и отображения)</label><input class="input" id="set-vin" ${demoLock ? 'disabled' : ''} value="${esc(car.vin || '')}" placeholder="17 символов VIN (не ключ)"></div>
+      <div class="small muted" style="margin-top:6px">Ключ канала v4 хранится только в защищённом хранилище (Keystore / WebCrypto) и вводится привязкой заново; вручную пароль канала не задаётся.</div>
       <div class="field" style="margin-top:10px"><label>Номер SIM T-Box</label><input class="input" id="set-sim-number" inputmode="tel" value="${esc(simNumberValue())}" placeholder="+7..."></div>
       <div class="row wrap" style="margin-top:8px;gap:8px">
         <button class="btn sm soft" data-action="settings:sim-save">${icon('check')} Записать номер</button>
       </div>
       <div class="row wrap" style="margin-top:10px;padding:10px 12px;border-radius:14px;background:var(--inset)">
-        <div style="min-width:0"><div class="tiny muted bold">КОД КАНАЛА</div><div class="bold" style="font-family:ui-monospace,Consolas,monospace;overflow-wrap:anywhere">${esc(channel || '—')}</div></div>
+        <div style="min-width:0"><div class="tiny muted bold">КАНАЛ v4 (CID)</div><div class="bold" style="font-family:ui-monospace,Consolas,monospace;overflow-wrap:anywhere">${esc(channel || '—')}</div>${car.epoch ? `<div class="tiny muted">epoch ${esc(car.epoch)}</div>` : ''}</div>
         <div class="spacer"></div>
         <button class="btn sm ghost" data-action="channel:copy">${icon('copy')} Копировать</button>
       </div>
@@ -10578,7 +10955,7 @@ function screenSettings() {
       <div class="card-title">Wi-Fi (локальный HTTP)</div>
       <div class="field" style="margin-top:10px"><label>IP / адрес ГУ</label><input class="input" id="set-host" ${demoLock ? 'disabled' : ''} value="${esc(car.host && car.host !== 'demo' ? car.host : '')}" placeholder="192.168.43.1"></div>
       <div class="field" style="margin-top:10px"><label>Порт HTTP на ГУ</label><input class="input" id="set-port" ${demoLock ? 'disabled' : ''} inputmode="numeric" value="${esc(car.port || 8765)}" placeholder="8765"></div>
-      <div class="field" style="margin-top:10px"><label>Код привязки HTTP (пароль ГУ)</label><input class="input" type="password" autocomplete="off" id="set-pairkey" ${demoLock ? 'disabled' : ''} value="${esc(car.key || '')}" placeholder="код привязки из ГУ"></div>
+      <div class="small muted" style="margin-top:8px">HTTP v4 подписывает запросы ключом канала (X-Chan-V/Cid/Epoch/TS/Nonce/Env); код привязки не используется.</div>
     </div>
 
     <div class="card" id="block-ble" data-transport-block="ble" style="margin-top:12px;${showBle ? '' : 'display:none'}">
@@ -10614,6 +10991,13 @@ function screenSettings() {
     <div class="card" style="margin-top:12px">
       <div class="card-title">Автоподключение</div>
       <div class="switch-row"><div class="txt"><div class="t">Автоподключаться при запуске</div><div class="s">Сразу открывать канал</div></div><div class="switch ${s.autoConnect ? 'on' : ''}" data-action="settings:autoconnect"></div></div>
+    </div>
+
+    <div class="card" id="activation-card" style="margin-top:12px">
+      <div class="card-title">Активировать</div>
+      <div class="card-sub">${car.cid ? ('Канал v4 привязан · ' + esc(String(car.cid).slice(0, 12)) + '… · epoch ' + esc(car.epoch || 1)) : 'Канал v4 ещё не привязан'}</div>
+      <button class="btn primary block" data-action="activate:pair" style="margin-top:10px">${icon('key')} Активировать (QR / код CH4)</button>
+      <button class="btn soft block" data-action="activate:hu" style="margin-top:8px">${icon('shield')} Активация ГУ через телефон</button>
     </div>`;
 }
 
@@ -10721,15 +11105,18 @@ async function saveSettings(connect = false) {
   }
 
   const old = S.car || {};
-  // Distinguish "field absent" from "field cleared": an empty VIN field must
-  // not silently fall back to the old value (then the field could never be
-  // cleared despite the hint).
+  // v4: the channel (cid/epoch/ck) is created only by pairing; settings edit
+  // non-secret metadata (VIN for license/display, host/port, SIM, name).
+  if (!old.demo && (!isV4CarMeta(old) || !isV4ChannelKey(String(old.channelKey || '').toLowerCase()))) {
+    toast('Сначала привяжите телефон v4 (QR или код CH4-…)', 'bad');
+    return false;
+  }
   const vinField = $('#set-vin');
   const vin = String(vinField ? vinField.value : (old.vin || '')).trim().toUpperCase();
-  // PH5-03: an existing but CLEARED field stays empty (never silently restores
-  // the old secret/pairing code/BLE key).
-  const secretField = $('#set-secret');
-  const secret = String(secretField ? secretField.value : (old.secret || ''));
+  if (vin && !validVin(vin)) {
+    toast('VIN: 17 символов A-Z 0-9 или оставьте поле пустым', 'bad');
+    return false;
+  }
   const simField = $('#set-sim-number');
   const simRaw = String(simField ? simField.value : (old.simNumber || '')).trim();
   const hostField = $('#set-host');
@@ -10737,35 +11124,8 @@ async function saveSettings(connect = false) {
   const { host: hostRaw, port } = splitHostPort(
     String(hostField ? hostField.value : (old.host || '')).trim(),
     Number((portField ? portField.value : '') || old.port || 8765));
-  const pairKeyField = $('#set-pairkey');
-  const pairKey = String(pairKeyField ? pairKeyField.value : (old.key || '')).trim();
-  const bleField = $('#set-ble');
-  const bleKey = String(bleField ? bleField.value : (old.bleKey != null ? old.bleKey : (old.secret || ''))).trim();
-  // Same VIN policy as pairing: empty VIN is allowed only for the local HTTP
-  // channel (host + pairing code are enough); MQTT/BLE/auto need VIN+password.
-  const vinRequired = type !== 'http';
-  if (vin && !validVin(vin)) {
-    toast('VIN: 17 символов A-Z 0-9 или оставьте поле пустым', 'bad');
-    return false;
-  }
-  if (!vin && vinRequired) {
-    toast('Для MQTT/BLE/Авто введите VIN (17 символов)', 'bad');
-    return false;
-  }
-  if (!vin && type === 'http' && (!hostRaw || !pairKey)) {
-    toast('Для HTTP без VIN нужны адрес ГУ и код привязки', 'bad');
-    return false;
-  }
-  if (!secret && (vin || type !== 'http')) {
-    toast('Введите пароль канала', 'bad');
-    return false;
-  }
   if (type === 'http' && !hostRaw) {
     toast('Введите IP или адрес ГУ для Wi-Fi', 'bad');
-    return false;
-  }
-  if (type === 'http' && !pairKey) {
-    toast('Введите код привязки HTTP (пароль ГУ)', 'bad');
     return false;
   }
   const useLocal = type === 'http' || type === 'auto';
@@ -10773,42 +11133,22 @@ async function saveSettings(connect = false) {
     ...old,
     name: old.name || 'Changan CS75 Plus',
     vin,
-    secret,
     transport: type,
     demo: false,
     host: useLocal ? hostRaw : '',
     port: useLocal ? (Number.isFinite(port) && port > 0 ? port : 8765) : (old.port || 8765),
-    key: useLocal ? pairKey : '',
-    bleKey,
     simNumber: simRaw,
   };
-  const vinChanged = String(old.vin || '').trim().toUpperCase() !== vin;
-  const channelChanged = vinChanged || String(old.secret || '') !== secret;
-  if (vin && secret && (!car.channelId || channelChanged)) {
-    const derived = await deriveChannel(vin, secret);
-    car.channelKey = derived.keyHex;
-    car.channelId = derived.channelId;
-  } else if (!vin) {
-    // No VIN => no MQTT channel identity; HTTP authenticates with the pairing code.
-    delete car.channelId;
-    delete car.channelKey;
-  }
-  if (!old.id || /demo/i.test(String(old.id))) {
-    const basis = String(car.channelId || car.host || car.key || 'local');
-    car.id = 'CAR-' + basis.slice(0, 6).toUpperCase();
-  }
+  for (const f of LEGACY_CAR_FIELDS) { try { delete car[f]; } catch {} }
+  car.cid = String(car.cid || car.channelId || '').toLowerCase();
+  car.channelId = car.cid;
+  car.epoch = Number(car.epoch) || 0;
+  car.channelKey = String(old.channelKey || car.channelKey || '').toLowerCase();
   S.car = car;
-  // Another VIN/channel: carState/engineRun/rolling epoch belong to the old car
-  // (same cleanup as pairing a new VIN).
-  if (channelChanged) {
-    resetCarSessionState();
-    resetRollingForNewCar();
-  }
   if (S.carState) S.carState.sim_number = simRaw;
-  // Saving the connection settings is an explicit user action: resume the
-  // broker sync that a trimmed QR may have paused. A changed channel gets a
-  // fresh transport from connectCar(), so do not push through the old one.
-  setBrokerSyncPaused(false, { save: false, resume: !channelChanged });
+  // VIN/host/name are metadata only: the v4 channel (cid/ck/epoch) is unchanged,
+  // so the rolling epoch and live state belong to the same channel.
+  setBrokerSyncPaused(false, { save: false, resume: true });
   save();
   applyTheme();
   toast('Настройки сохранены', 'ok');
@@ -10941,7 +11281,7 @@ async function unbindCar(opts = {}) {
 /* ================= about ================= */
 function screenAbout() {
   return `<div class="section-head"><h2>О приложении</h2><button class="btn sm ghost" data-action="nav:more">Назад</button></div>
-    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.70</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
+    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.72</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
 }
 
 /* ================= QR scanner ================= */
@@ -11157,7 +11497,9 @@ document.addEventListener('click', async e => {
   if (action === 'auth:regback') { S.regStep = null; S.regPending = null; render(); return; }
 
   if (action === 'pair:scan') { openQrScanner(); return; }
-  if (action === 'pair:manual') { const p = pairingFromForm(); if (p) applyPairing(p); return; }
+  if (action === 'pair:manual') { handleManualPair(); return; }
+  if (action === 'activate:hu') { runHuActivationViaPhone(); return; }
+  if (action === 'activate:pair') { navigate('pair'); return; }
   if (action === 'ble:toggle') {
     S.btKey[key] = !S.btKey[key];
     save();
@@ -11960,6 +12302,13 @@ async function startupConnectFlow() {
   if (!appVisibleNow()) { startupConnectPending = true; return; }
   startupConnectStarted = true;
   startupConnectPending = false;
+  // 5.71: in the PWA the encrypted vault is decrypted asynchronously before
+  // any secret is used; the native APK bridge is synchronous (instant).
+  if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady();
+  // Re-render with restored VIN/channel labels and apply the PIN lock once the
+  // vault has delivered pin.salt/pin.hash.
+  try { render(); } catch {}
+  try { if (!S.locked) maybeLockApp(); } catch {}
   if (!S.car) {
     // No saved car: pairing owns the screen. A previous "exited demo" flag must
     // not trap the user on the settings screen - pair is the only way forward.
