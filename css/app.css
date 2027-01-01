@@ -1269,6 +1269,8 @@ input[type="range"] { min-width: 0; width: 100%; }
   max-height: 50dvh;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
   padding: 10px 14px 12px;
   background: var(--bg);
   border-top: 1px solid var(--line);
@@ -1287,6 +1289,59 @@ input[type="range"] { min-width: 0; width: 100%; }
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+/* 5.75: свотчи цвета кузова (7) и салона (6) — доступные кнопки 64px+, сетка с переносом */
+.car3d-swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: 8px;
+}
+.car3d-swatch {
+  appearance: none;
+  -webkit-appearance: none;
+  min-height: 64px;
+  padding: 8px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.1;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.car3d-swatch .sw-dot {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2px solid rgba(255,255,255,.55);
+  box-shadow: 0 0 0 1px var(--line) inset;
+  flex: none;
+}
+.car3d-swatch .sw-lbl {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.car3d-swatch.on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.car3d-swatch.on .sw-dot {
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--accent);
+}
+.car3d-swatch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .car3d-btn {
   appearance: none;
@@ -1393,7 +1448,8 @@ input[type="range"] { min-width: 0; width: 100%; }
   z-index: 1;
   /* 5.57: вращение пальцем/мышью по двум осям (жест на canvas не скроллит страницу) */
   pointer-events: auto;
-  touch-action: none;
+  /* 5.74: вертикальный свайп по hero — прокрутка страницы (iOS Safari/PWA); вращение по горизонтали — JS */
+  touch-action: pan-y;
   cursor: grab;
   -webkit-user-select: none;
   user-select: none;
@@ -1521,4 +1577,57 @@ input[type="range"] { min-width: 0; width: 100%; }
 }
 @media (max-width: 380px) {
   .brand-car { font-size: 14px; }
+}
+
+/* ================= 5.74: phone scroll — Home scrolls naturally like other tabs =================
+   The 4.89 home-lock made html/body/.app/.home-screen height:100% + overflow:hidden on Home.
+   On iPhone Safari/PWA that left the Home screen unscrollable whenever the content was taller
+   than the visible viewport (dynamic toolbar, small screen, large font) and the full-card 3D
+   canvas swallowed vertical swipes. Keep the same look when everything fits (min-height = visible
+   viewport), but never clip: if content is taller, the document scrolls normally. */
+@media (max-width: 620px) {
+  html.home-lock, html.home-lock body {
+    height: auto;
+    min-height: 100%;
+    overflow-x: hidden;
+    overflow-y: visible;
+    overscroll-behavior: none;
+  }
+  html.home-lock .app {
+    height: auto;
+    min-height: min(var(--app-h, 100dvh), 100dvh);
+    overflow: visible;
+    padding-bottom: calc(86px + var(--safe-bottom));
+  }
+  html.home-lock .home-screen {
+    height: auto;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  html.home-lock .home-one {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  html.home-lock .home-hero {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 260px;
+    max-height: none;
+  }
+  html.home-lock .home-quick { flex: 0 0 auto; margin-top: 0; }
+}
+/* 5.74: keep the 5.70 iPhone standalone viewport fix (WebKit 301108/313800) on Home:
+   the document must stay at least screen-tall so iOS gives the full-screen viewport and
+   the fixed bottom nav / safe-area stay at the real bottom edge. Scrolling still works
+   because height stays auto and content can overflow the min-height. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html.home-lock { min-height: min(100lvh, calc(100% + var(--safe-top))); }
 }

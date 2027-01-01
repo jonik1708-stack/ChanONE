@@ -6,7 +6,7 @@
  */
 'use strict';
 
-var CACHE_VERSION = 'chanone-static-5.73-205';
+var CACHE_VERSION = 'chanone-static-5.76-208';
 var PRECACHE = [
   './',
   './index.html',
@@ -19,6 +19,7 @@ var PRECACHE = [
   './js/phone_gate.js',
   './js/app.js',
   './js/car3d.js',
+  './js/car_colors.js',
   './js/vendor/three/three.module.min.js',
   './js/vendor/three/GLTFLoader.js',
   './js/vendor/three/BufferGeometryUtils.js',
@@ -69,6 +70,9 @@ self.addEventListener('fetch', function (event) {
   if (!req || req.method !== 'GET') return;
   var url;
   try { url = new URL(req.url); } catch (e) { return; }
+  // Never intercept blob:/data: requests (GLTFLoader loads embedded GLB
+  // textures via blob: URLs; SW cache/fetch would break them on some WebViews).
+  if (url.protocol === 'blob:' || url.protocol === 'data:') return;
   if (url.origin !== self.location.origin) return;
 
   if (req.mode === 'navigate') {

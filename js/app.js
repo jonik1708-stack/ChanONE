@@ -4,7 +4,7 @@ import {
   haptic, clamp, dayName, featureEnabled, normBase, isLocalHost, sleep
 } from './util.js';
 import { sha256Hex, hmacSha256Hex, hmacSha256Bytes, randomHex, pbkdf2Hex, pinHash, constantTimeEqual } from './crypto.js';
-import { parsePairing, buildPairingUri, maskKey, isV4CarMeta, isV4ChannelKey, parseProvisionFromUrlParts, parseProvisionUri, stripProvisionFromHref, PROVISION_VIN } from './pairing.js';
+import { parsePairing, buildPairingUri, maskKey, isV4CarMeta, isV4ChannelKey, parseProvisionFromUrlParts, parseProvisionUri, stripProvisionFromHref } from './pairing.js';
 import { TransportManager, MqttTransport, brokerFeedCheckMessage, requestBrokerFeedRefresh, nativeFetch, httpEnvelopeHeaders, V4PairingClient } from './transport.js';
 import { getBrokerFeedState, setBrokerFeedUrlsFromQr, discoverAndApplyBrokers, maybeAutoDiscoverBrokers } from './broker_feed.js';
 import { demoInitialState, demoResetState } from './demo.js';
@@ -2366,6 +2366,21 @@ function makeManager(mode) {
       try { syncTboxWakeMinFromState(S.carState); } catch {}
       // Freshness for the UI comes from the payload ts, never from arrival.
       notePayloadTs(st);
+      // 5.75: the car was seen on ANY broker (secondary listener state is a
+      // read-only merge, but the UI must honestly show online/connected now).
+      if (secondary && S.car && !S.car.demo) {
+        try {
+          const tsNow = typeof lastDataTs === 'function' ? lastDataTs() : 0;
+          if (tsNow > 0 && Date.now() - tsNow <= 20 * 1000 && st && st.online !== false) {
+            S.connected = true;
+            S.vehicleStale = false;
+            if (['stale', 'offline', 'scanning', 'connecting', 'idle', 'lost', 'closed'].includes(String(S.transportStatus || ''))) {
+              setTransportStatus('connected', 'mqtt');
+            }
+            if (typeof noteSignalGood === 'function') noteSignalGood('link');
+          }
+        } catch { /* ignore */ }
+      }
       // Cache the last valid fuel with the payload ts of THIS snapshot (render never writes).
       try { syncFuelCache(st); } catch {}
       // Keep an open geolocation modal live without re-rendering the app.
@@ -3405,6 +3420,41 @@ function brokerItems() {
   return fallbackBrokers();
 }
 
+/** 5.75: per-broker connection statuses from the live MQTT transport (main + listeners). */
+function brokerConnectionStatuses() {
+  try {
+    const m = manager;
+    if (m && typeof m.brokerStatuses === 'function') {
+      const list = m.brokerStatuses();
+      if (Array.isArray(list)) return list;
+    }
+  } catch { /* ignore */ }
+  return [];
+}
+
+function brokerConnStatus(b) {
+  const list = brokerConnectionStatuses();
+  const id = String(b?.id || '').toLowerCase();
+  const host = String(b?.host || '').toLowerCase();
+  const hit = list.find(x => (id && String(x.id || '').toLowerCase() === id)
+    || (host && String(x.host || '').toLowerCase() === host));
+  return hit || { status: 'disconnected', connected: false, primary: false, detail: '' };
+}
+
+function brokerStatusLabel(st) {
+  if (st === 'connected') return 'Подключён';
+  if (st === 'connecting') return 'Подключается';
+  if (st === 'error') return 'Ошибка';
+  return 'Отключён';
+}
+
+function brokerConnectionSummary() {
+  const list = brokerConnectionStatuses();
+  const total = brokerItems().length || list.length || 0;
+  const connected = list.filter(x => x && x.status === 'connected').length;
+  return { list, total, connected };
+}
+
 function activeBrokerItem() {
   const bm = brokerManager();
   if (bm) {
@@ -3565,7 +3615,12 @@ function brokerRowHtml(b, i, isActive, isPinned = false) {
   const key = brokerKey(b);
   const marker = blocked ? 'карантин' : isPinned ? (isActive ? 'активный · выбран' : 'выбран') : isActive ? 'активный' : 'резерв';
   const chip = blocked ? 'bad' : isPinned ? 'warn' : isActive ? 'ok' : '';
-  const dot = blocked ? 'off' : isActive ? 'on' : '';
+  // 5.75: live connection status of every broker (as in the activator app).
+  const bst = typeof brokerConnStatus === 'function' ? brokerConnStatus(b) : { status: 'disconnected' };
+  const bstate = blocked ? 'disconnected' : String(bst.status || 'disconnected');
+  const bstateLabel = typeof brokerStatusLabel === 'function' ? brokerStatusLabel(bstate) : bstate;
+  const bstateChip = bstate === 'connected' ? 'ok' : bstate === 'connecting' ? 'warn' : bstate === 'error' ? 'bad' : '';
+  const dot = blocked ? 'off' : bstate === 'connected' ? 'on' : bstate === 'connecting' ? 'warn' : bstate === 'error' ? 'off' : '';
   // data-key is brokerKey() (id|name); data-host is the fallback identifier the
   // core manager can match when the stored id changed.
   // 4.99: in auto mode the server is fixed to the last used one; manual switch
@@ -3581,7 +3636,7 @@ function brokerRowHtml(b, i, isActive, isPinned = false) {
   return `<div class="row" style="align-items:flex-start;padding:10px 12px;border-radius:14px;background:var(--inset);border:1px solid ${isActive && !blocked ? 'var(--accent)' : 'transparent'}">
     <span class="dot ${dot}" style="margin-top:7px"></span>
     <div class="spacer" style="min-width:0">
-      <div class="row" style="gap:6px;flex-wrap:wrap"><span class="bold small">${esc(name)}</span><span class="chip ${chip}">${marker}</span></div>
+      <div class="row" style="gap:6px;flex-wrap:wrap"><span class="bold small">${esc(name)}</span><span class="chip ${chip}">${marker}</span><span class="chip ${bstateChip}" data-broker-status="${esc(bstate)}">${esc(bstateLabel)}</span>${bst.primary ? '<span class="chip ok">основной</span>' : ''}</div>
       <div class="tiny muted" style="font-family:ui-monospace,Consolas,monospace;word-break:break-all;margin-top:2px">${esc(host || 'адрес не задан')}</div>
       <div class="tiny muted" style="font-family:ui-monospace,Consolas,monospace;word-break:break-all">${esc(brokerEndpointText(b))}</div>
       ${blocked ? `<div class="tiny" style="margin-top:4px;color:var(--danger)">Карантин · снятие в защите</div>` : ''}
@@ -3619,9 +3674,11 @@ function brokerCardHtml() {
   const e2e = e2eInfo();
   const managed = !!brokerManager();
   const autoMode = typeof autoBrokerSelectEnabled === 'function' ? autoBrokerSelectEnabled() : true;
+  const connSum = typeof brokerConnectionSummary === 'function' ? brokerConnectionSummary() : { connected: 0, total: list.length };
   const title = list.length === 4 ? 'Брокеры MQTT (основной + 3 резервных)' : `Брокеры MQTT (${list.length})`;
   return `<div class="card" style="margin-bottom:12px">
     <div class="row"><div class="spacer"><div class="card-title">${esc(title)}</div><div class="card-sub">${managed ? (autoMode ? 'Авто: последний сервер + резерв' : 'Ручной: кнопка «Подключиться»') : 'Только текущий адрес'}</div></div><span class="chip ${S.connected ? 'ok' : ''}">${S.connected ? 'активен' : 'нет связи'}</span></div>
+    <div class="small muted" data-broker-summary style="margin-top:8px">Подключено ${connSum.connected}/${connSum.total}</div>
     <div style="display:grid;gap:8px;margin-top:10px">${list.map((b, i) => brokerRowHtml(b, i, i === activeIdx, !!pinnedKey && brokerKey(b) === pinnedKey)).join('')}</div>
     ${managed ? `<div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
       <button class="btn ghost sm" data-action="brokers:feed-check" ${brokerFeedBusy ? 'disabled' : ''}>Проверить обновление брокеров</button>
@@ -3757,6 +3814,13 @@ function onBrokerManagerChange() {
   if (!typing) scheduleRender();
 }
 
+/** 5.75: live per-broker connection status changed (connecting/connected/error). */
+function onBrokerStatusChange() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const typing = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+  if (!typing) scheduleRender();
+}
+
 /** Subscribe once per BrokerManager instance + the window event from transport.js. */
 function syncBrokerUi() {
   const bm = brokerManager();
@@ -3777,6 +3841,7 @@ function syncBrokerUi() {
   }
   if (!brokerUiWindowBound && typeof window !== 'undefined') {
     window.addEventListener('changan-brokers-changed', onBrokerManagerChange);
+    window.addEventListener('changan-broker-status', onBrokerStatusChange);
     window.addEventListener('changan-security-alert', onSecurityAlertEvent);
     window.addEventListener('changan-broker-quarantine', onBrokerQuarantineEvent);
     window.addEventListener('changan-broker-quarantine-cleared', onBrokerManagerChange);
@@ -6355,7 +6420,6 @@ async function exitDemo() {
  * existing vault exactly like a completed pairing, updates the car record,
  * clears the URL, connects MQTT v4 and opens Home. The ck is never logged and
  * never written to localStorage (only to SecretVault via save()). */
-let __provisionBoot = null;
 
 function clearProvisionUrl() {
   try {
@@ -6397,6 +6461,12 @@ function readProvisionFromLocation() {
 
 async function importProvision(prov, opts = {}) {
   try {
+    // 5.75 (red-team 5): provisioning must never overwrite the phone binding silently.
+    if (!opts || opts.confirmed !== true) {
+      S.provisionError = 'Требуется подтверждение';
+      try { toast('Активация: требуется подтверждение', 'warn'); } catch {}
+      return false;
+    }
     if (!prov || typeof prov !== 'object') throw new Error('Некорректная ссылка активации');
     const cid = String(prov.cid || '').toLowerCase();
     const channelKey = String(prov.channelKey || '').toLowerCase();
@@ -6410,14 +6480,15 @@ async function importProvision(prov, opts = {}) {
     }
     const prev = S.car && !S.car.demo ? S.car : null;
     const same = !!(prev && String(prev.cid || prev.channelId || '').toLowerCase() === cid);
-    const vin = String(opts.vin || PROVISION_VIN || 'LS4ASE2E6TD020188').trim().toUpperCase();
+    const prevVin = same && prev ? prev.vin : '';
+    const vin = String(opts.vin || prevVin || prov.vin || '').trim().toUpperCase();
     const ok = await applyPairing({
       v: 4,
       cid,
       epoch,
       channelKey,
       name: (same && prev.name) || 'Changan CS75 Plus',
-      vin: validVin(vin) ? vin : PROVISION_VIN,
+      vin: validVin(vin) ? vin : '',
       host: (same && prev.host) || '',
       port: (same && prev.port) || 8765,
     });
@@ -6446,12 +6517,23 @@ function screenPair() {
   const provErr = S.provisionError
     ? `<div class="auth-note" id="provision-error" style="margin-bottom:12px;border-color:var(--warn,#f59e0b)">Активация не выполнена: ${esc(S.provisionError)}</div>`
     : '';
-  const provWait = S.pendingProvision
-    ? '<div class="auth-note" style="margin-bottom:12px">Импорт активации v4…</div>'
+  const pp = S.pendingProvision;
+  const provConfirm = pp
+    ? `<div class="card" id="provision-confirm" style="margin-bottom:12px;border-color:var(--warn,#f59e0b)">
+        <div class="card-title">Найдена ссылка активации канала</div>
+        <div class="card-sub">Канал ${esc(String(pp.cid || '').slice(0, 12))}… · epoch ${esc(String(pp.epoch || ''))}</div>
+        <div class="small" style="margin-top:8px">${car && !car.demo && String(car.cid || car.channelId || '').toLowerCase() !== String(pp.cid || '').toLowerCase()
+          ? 'Внимание: текущая привязка (' + esc(car.name || 'автомобиль') + (car.vin ? ' · VIN ' + esc(car.vin) : '') + ' · канал ' + esc(String(car.cid || car.channelId || '').slice(0, 10)) + '…) будет заменена новым каналом.'
+          : 'Текущая привязка телефона будет обновлена этим каналом.'}</div>
+        <div class="row wrap" style="margin-top:12px;gap:8px">
+          <button class="btn primary" data-action="prov:apply">Применить</button>
+          <button class="btn soft" data-action="prov:cancel">Отмена</button>
+        </div>
+      </div>`
     : '';
   return `<div class="auth-wrap" style="max-width:560px">
     <div class="auth-logo"><img src="assets/icon-512.png" alt=""><div class="name">ChanONE</div><h1>Привязка к автомобилю</h1><p>Протокол v4 · QR с экрана ГУ · Bluetooth, Wi-Fi и MQTT</p></div>
-    ${provErr}${provWait}${legacyNote}
+    ${provErr}${provConfirm}${legacyNote}
     ${car ? `<div class="card" style="margin-bottom:12px"><div class="row"><div class="ico" style="width:42px;height:42px;border-radius:14px;background:var(--accent-soft);color:var(--accent-text);display:grid;place-items:center">${icon('car')}</div><div class="spacer"><div class="bold">${esc(car.name)}</div><div class="small muted">${esc(car.cid ? ('канал ' + car.cid.slice(0, 10) + '…') : (car.id || ''))}</div></div><span class="chip ok">Привязан</span></div></div>` : ''}
     <div class="card" style="text-align:center">
       <div style="width:86px;height:86px;border-radius:26px;background:var(--accent-soft);color:var(--accent-text);display:grid;place-items:center;margin:0 auto 12px">${icon('qr')}</div>
@@ -6842,6 +6924,16 @@ async function applyPairing(p, generation = null) {
   };
   const prev = S.car && !S.car.demo ? S.car : null;
   const sameCar = sameCarIdentity(prev, next);
+  const cidChanged = !prev || String(prev.cid || prev.channelId || '').toLowerCase() !== cid;
+  if (cidChanged) {
+    // 5.75: new channel/provisioning must not stick to the previous active broker;
+    // reset the saved choice so the phone starts from the default (EMQX) and all brokers.
+    try {
+      const bm0 = brokerManager();
+      if (bm0 && typeof bm0.resetActiveBroker === 'function') bm0.resetActiveBroker();
+      else if (bm0 && typeof bm0.setActiveBroker === 'function') bm0.setActiveBroker(null);
+    } catch { /* ignore */ }
+  }
   if (typeof manager !== 'undefined' && manager) {
     try { await manager.disconnect(); } catch {}
     manager = null;
@@ -6961,9 +7053,11 @@ async function handleQrText(text) {
   }
   if (!p || p.v !== 4) { toast('Нужен QR привязки v4 с экрана ГУ', 'bad'); return; }
   if (p.provision) {
-    // 5.73: scanned owner provisioning QR (direct import, no pairing window).
-    try { if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady(); } catch {}
-    await importProvision(p);
+    // 5.75: scanned provisioning QR/link only opens the explicit confirmation prompt.
+    S.pendingProvision = p;
+    S.provisionError = '';
+    S.screen = 'pair';
+    try { render(); } catch {}
     return;
   }
   if (p.manual) { handleManualPair(); return; }
@@ -7010,7 +7104,13 @@ async function handleManualPair() {
       return false;
     }
   }
-  if (prov) return importProvision(prov);
+  if (prov) {
+    S.pendingProvision = prov;
+    S.provisionError = '';
+    S.screen = 'pair';
+    try { render(); } catch {}
+    return true;
+  }
   const p = pairingFromForm();
   if (!p) return false;
   if (typeof manager !== 'undefined' && manager) {
@@ -9210,6 +9310,17 @@ function transportLinkAlive() {
     sleeping car must not turn it red - that is the "Машина" row. */
 function serverLinkInfo() {
   if (isDemoMode()) return { text: 'демо', cls: 'warn' };
+  const sum = typeof brokerConnectionSummary === 'function'
+    ? brokerConnectionSummary() : { list: [], total: 0, connected: 0 };
+  const hasBrokers = sum.total > 0 && (!!manager || sum.connected > 0);
+  if (hasBrokers) {
+    const text = `Подключено ${sum.connected}/${sum.total}`;
+    const liveCar = S.connected || transportLinkAlive()
+      || (typeof signalLinkInertiaHeld === 'function' && signalLinkInertiaHeld());
+    if (sum.connected > 0 || liveCar) return { text, cls: 'on' };
+    if (S.transportStatus === 'connecting' || S.wake?.pending) return { text, cls: 'warn' };
+    return { text, cls: 'off' };
+  }
   if (S.connected || transportLinkAlive()
       || (typeof signalLinkInertiaHeld === 'function' && signalLinkInertiaHeld())) return { text: 'подключён', cls: 'on' };
   if (S.transportStatus === 'scanning') return { text: 'поиск…', cls: 'warn' };
@@ -10912,7 +11023,7 @@ const MANUAL = [
   ["Руководство", "Руководство: эта памятка; разделы открываются как аккордеон, можно держать несколько открытыми."],
   ["Демо-режим", "Демо-режим: имитация автомобиля без связи; сетевые настройки, брокеры, защита и сброс подключения заблокированы. Выход — в «Ещё», демо-PIN 123456."],
   ["Расписание", "Расписание климата: пока не исполняется, экран недоступен; значения по умолчанию ни на что не влияют."],
-  ["О приложении", "О приложении: ChanONE, версия 5.73; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
+  ["О приложении", "О приложении: ChanONE, версия 5.76; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
   ["Режим связи с ГУ", "Режим связи с ГУ: «Авто» — ГУ бодра 24 ч от последнего подтверждённого автозапуска; если его не было — 24 ч от использования приложения, затем штатный сон. «Всегда на связи» — ГУ не спит. «Энергосбережение» — всегда штатный сон. Источник — только state ГУ; локально режим не сохраняется, команда hold_mode_set уходит на ГУ и ждёт подтверждения. В карточке коротко: «Авто · до 08:30», «Всегда на связи», «Энергосбережение»; «Нет данных ГУ» — нет свежего state или связи (устаревший/офлайн state показывается нейтрально); «ГУ не поддерживает режим» — старая прошивка ГУ. В демо и без поддержки ГУ кнопки недоступны."],
   ["Калибровка АКБ 12 В", "Калибровка АКБ 12 В: «T-Box (сырое)» — напряжение на входе KL30; «+ Клеммы (реальное)» — поправка по мультиметру (клеммы, 6–20 В, шаг 0,1 В, ±3 В), хранится только на телефоне и не меняет данные ГУ. Поправка применяется к показаниям на телефоне. Порог пробуждения T-Box (по умолчанию 11,9 В) сравнивается с напряжением на главном экране: ниже порога запрос к T-Box не отправляется; порог хранится на телефоне и передаётся в ГУ/облако без пересборки."],
   ["Безопасность команд", "Защита команд: E2E (AES-256-GCM) шифрует команды и состояние общим ключом канала — брокер видит только шифротекст; нужны WebCrypto (HTTPS/localhost) и ключ канала. Rolling-коды — одноразовые коды, каждая команда расходует один код, защита от повтора (replay); остаток виден в строке. Двухфазное подтверждение — команда выполняется после второго подтверждения, экспериментально и только если ГУ поддерживает. «Сбросить безопасность» снимает карантин брокеров и предупреждение о подлоге на телефоне и ГУ; «Сбросить rolling-коды» выключает коды, разблокирует устройство и сбрасывает локальные коды. Сброс — только если тревога ложная."],
@@ -11393,7 +11504,7 @@ async function unbindCar(opts = {}) {
 /* ================= about ================= */
 function screenAbout() {
   return `<div class="section-head"><h2>О приложении</h2><button class="btn sm ghost" data-action="nav:more">Назад</button></div>
-    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.73</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
+    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.76</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
 }
 
 /* ================= QR scanner ================= */
@@ -11610,6 +11721,18 @@ document.addEventListener('click', async e => {
 
   if (action === 'pair:scan') { openQrScanner(); return; }
   if (action === 'pair:manual') { handleManualPair(); return; }
+  if (action === 'prov:apply') {
+    const prov = S.pendingProvision;
+    if (!prov) { toast('Нет ссылки активации для применения', 'warn'); return; }
+    await importProvision(prov, { confirmed: true });
+    return;
+  }
+  if (action === 'prov:cancel') {
+    S.pendingProvision = null;
+    S.provisionError = '';
+    if (S.car && !S.car.demo) navigate('home'); else render();
+    return;
+  }
   if (action === 'activate:hu') { runHuActivationViaPhone(); return; }
   if (action === 'activate:pair') { navigate('pair'); return; }
   if (action === 'ble:toggle') {
@@ -12349,28 +12472,15 @@ try {
 [150, 400, 900, 1500].forEach((ms) => setTimeout(syncAppHeight, ms));
 
 load();
-// 5.73: direct owner-provisioning link (changan://provision or #provision/#prov):
-// parsed once at boot, URL hash/query cleared immediately, ck goes only to the
-// vault (via applyPairing -> save), transport starts and the app opens Home.
+// 5.75: provisioning link (changan://provision or #provision/#prov) is parsed once
+// at boot and the URL is cleared immediately, but it is NOT applied automatically:
+// the user must confirm it on screenPair (current binding is never overwritten silently).
 try {
   const __provRes = readProvisionFromLocation();
   if (__provRes && __provRes.ok && __provRes.provision) {
     S.pendingProvision = __provRes.provision;
     S.provisionError = '';
-    __provisionBoot = (async () => {
-      try {
-        if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady();
-        const ok = await importProvision(__provRes.provision);
-        if (!ok) S.provisionError = S.provisionError || 'Не удалось сохранить активацию v4';
-        try { render(); } catch {}
-        return ok;
-      } catch (e) {
-        S.provisionError = String(e?.message || 'Ошибка импорта активации');
-        try { render(); } catch {}
-        return false;
-      }
-    })();
-    __provisionBoot.catch(() => {});
+    S.screen = 'pair';
   } else if (__provRes && __provRes.ok === false) {
     S.provisionError = __provRes.error || 'Некорректная ссылка активации';
     setTimeout(() => { try { toast('Активация: ' + S.provisionError, 'bad'); } catch {} }, 0);
@@ -12446,19 +12556,8 @@ async function startupConnectFlow() {
   // 5.71: in the PWA the encrypted vault is decrypted asynchronously before
   // any secret is used; the native APK bridge is synchronous (instant).
   if (typeof ensureSecretVaultReady === 'function') await ensureSecretVaultReady();
-  // 5.73: wait for a boot-time provisioning import (if the URL carried one) so
-  // it is not connected twice and Home is shown as soon as it succeeds.
-  if (typeof __provisionBoot !== 'undefined' && __provisionBoot) {
-    let provOk = false;
-    try { provOk = await __provisionBoot; } catch { provOk = false; }
-    try { render(); } catch {}
-    try { if (!S.locked) maybeLockApp(); } catch {}
-    if (provOk) {
-      try { manager?.setAppForeground?.(true); } catch {}
-      sendPresence('startup');
-      return;
-    }
-  }
+  // 5.75: an unconfirmed provisioning link is never applied at startup; it waits
+  // for the explicit confirmation prompt (screenPair) after the vault is ready.
   // Re-render with restored VIN/channel labels and apply the PIN lock once the
   // vault has delivered pin.salt/pin.hash.
   try { render(); } catch {}
@@ -12615,7 +12714,7 @@ if (window.AndroidNotify || window.AndroidHttp) {
     if (!(e.target instanceof Element)) return;
     if (e.target.closest(ignoreScrollStart)) return;
     const t = e.touches[0];
-    touch = { x: t.clientX, y: t.clientY, lastY: t.clientY, lastT: performance.now(), vy: 0, dragging: false, scroller: e.target.closest('.modal, .cam-viewer, .lock-overlay') || window };
+    touch = { x: t.clientX, y: t.clientY, lastY: t.clientY, lastT: performance.now(), vy: 0, dragging: false, scroller: e.target.closest('.modal, .cam-viewer, .lock-overlay, .car3d-panel') || window };
   }, { passive: true });
   document.addEventListener('touchmove', e => {
     if (!touch || e.touches.length !== 1) return;

@@ -29,6 +29,7 @@
  */
 import * as THREE from './vendor/three/three.module.min.js';
 import { GLTFLoader } from './vendor/three/GLTFLoader.js';
+import { loadCarColor, saveCarColor, normalizeCarColor, getBodyColor, getInteriorTheme, BODY_COLORS, INTERIOR_THEMES, ATLAS_BY_MATERIAL, recolorAtlas, interiorSwatchCss, COLOR_STORAGE_KEY, DEFAULT_CAR_COLOR, ATLAS_MASK_VERSION } from './car_colors.js';
 
 const MODEL_URL = new URL('../assets/car3d/cs75plus_cluster_car.glb', import.meta.url).href;
 
@@ -500,6 +501,186 @@ function carExtrasDebug(extras) {
   };
 }
 
+/** 5.74: restore the previous white pearl body colour (5.54–5.67 model used the
+ *  car_atlas material: metallic 0, roughness 0.6, bright pixels ~#D2D3D5 with a
+ *  slight cold tint B-R=+3). The C928 car_paint material (metallic 0.2, roughness
+ *  0.3, grey C928_P1_carpaint.jpg, no envMap) rendered darker and flatter.
+ *  Only the body paint material is touched: glass, interior, chrome, wheels and
+ *  lights stay exactly as in the C928 model. */
+const PAINT_METALNESS = 0.0;
+const PAINT_ROUGHNESS = 0.6;
+const PAINT_TINT = [1.00, 1.005, 1.015];
+
+/* ================= 5.75: цвет кузова и тема салона =================
+ * Общее состояние для hero и оверлея «3D-авто»; слоты — загруженные модели
+ * (два рендерера). Дефолт crystal_white + curtain_night_black = вид 5.74 1:1. */
+let colorState = loadCarColor();
+const colorSlots = new Set();
+
+function applyBodyPaint(m) {
+  if (!m || !m.color) return;
+  const body = getBodyColor(colorState.body);
+  if (body.id === DEFAULT_CAR_COLOR.body) {
+    m.metalness = PAINT_METALNESS;
+    m.roughness = PAINT_ROUGHNESS;
+    if (typeof m.color.setRGB === 'function') m.color.setRGB(PAINT_TINT[0], PAINT_TINT[1], PAINT_TINT[2]);
+  } else {
+    const p = body.paint || {};
+    m.metalness = clamp(Number(p.metalness) || 0, 0, 0.25);
+    m.roughness = clamp(Number(p.roughness) || 0.4, 0.25, 0.7);
+    const c = new THREE.Color(body.hex);
+    const gain = Number(p.gain) || 1;
+    if (typeof m.color.setRGB === 'function') m.color.setRGB(c.r * gain, c.g * gain, c.b * gain);
+  }
+  m.needsUpdate = true;
+}
+
+function applyInteriorTheme(m, slot) {
+  const atlasKey = ATLAS_BY_MATERIAL[m.name];
+  if (!atlasKey) return;
+  if (!m.userData) m.userData = {};
+  if (!m.userData.__origMap) m.userData.__origMap = m.map;
+  const orig = m.userData.__origMap;
+  const theme = getInteriorTheme(colorState.interior);
+  if (theme.id === DEFAULT_CAR_COLOR.interior || !orig || !orig.image) {
+    const oldTex = m.userData.__colorTex;
+    if (m.map !== orig) m.map = orig;
+    m.userData.__colorTex = null;
+    m.userData.__colorTheme = '';
+    if (oldTex) { try { oldTex.dispose(); } catch { /* ignore */ } }
+    m.needsUpdate = true;
+    return;
+  }
+  if (m.userData.__colorTex && m.userData.__colorTheme === theme.id && m.map === m.userData.__colorTex) return;
+  const res = recolorAtlas(orig.image, atlasKey, theme);
+  if (!res || !res.canvas) {
+    if (m.map !== orig) m.map = orig;
+    m.needsUpdate = true;
+    return;
+  }
+  const tex = new THREE.CanvasTexture(res.canvas);
+  tex.flipY = false;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = orig.wrapS;
+  tex.wrapT = orig.wrapT;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Number(slot && slot.maxAniso) || Number(orig.anisotropy) || 1;
+  tex.needsUpdate = true;
+  const oldTex = m.userData.__colorTex;
+  m.map = tex;
+  m.userData.__colorTex = tex;
+  m.userData.__colorTheme = theme.id;
+  m.needsUpdate = true;
+  if (oldTex && oldTex !== tex) { try { oldTex.dispose(); } catch { /* ignore */ } }
+}
+
+function applyColorSlot(slot) {
+  if (!slot || !slot.model) return;
+  const seen = new Set();
+  slot.model.traverse(o => {
+    if (!o.isMesh || !o.material) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    mats.forEach(m => {
+      if (!m || seen.has(m)) return;
+      seen.add(m);
+      if (String(m.name || '').indexOf('car_paint') >= 0) applyBodyPaint(m);
+      else if (ATLAS_BY_MATERIAL[m.name]) applyInteriorTheme(m, slot);
+    });
+  });
+  try { slot.invalidate?.(); } catch { /* ignore */ }
+}
+
+function registerColorSlot(model, renderer, invalidate) {
+  if (!model) return null;
+  let maxAniso = 1;
+  try {
+    if (renderer && renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function') {
+      maxAniso = renderer.capabilities.getMaxAnisotropy();
+    }
+  } catch { maxAniso = 1; }
+  const slot = { model, renderer, invalidate, maxAniso: maxAniso > 0 ? maxAniso : 1 };
+  colorSlots.add(slot);
+  applyColorSlot(slot);
+  return slot;
+}
+
+function unregisterColorSlot(slot) {
+  if (!slot) return;
+  colorSlots.delete(slot);
+  try {
+    slot.model.traverse(o => {
+      if (!o.isMesh || !o.material) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(m => {
+        if (!m || !m.userData) return;
+        const oldTex = m.userData.__colorTex;
+        const orig = m.userData.__origMap;
+        if (oldTex) { try { oldTex.dispose(); } catch { /* ignore */ } }
+        if (orig && m.map === oldTex) m.map = orig;
+        m.userData.__colorTex = null;
+        m.userData.__colorTheme = '';
+      });
+    });
+  } catch { /* ignore */ }
+}
+
+function colorDebug() {
+  const maps = new Set();
+  for (const slot of colorSlots) {
+    try {
+      slot.model.traverse(o => {
+        if (!o.isMesh || !o.material) return;
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        mats.forEach(m => {
+          if (m && m.userData && m.userData.__colorTex && m.map === m.userData.__colorTex) maps.add(String(m.name || ''));
+        });
+      });
+    } catch { /* ignore */ }
+  }
+  return {
+    body: colorState.body,
+    interior: colorState.interior,
+    bodyHex: getBodyColor(colorState.body).hex,
+    interiorSwatch: getInteriorTheme(colorState.interior).swatch,
+    maskVersion: ATLAS_MASK_VERSION,
+    maps: Array.from(maps).sort(),
+  };
+}
+
+/** Текущий выбор {v, body, interior}. */
+export function getCarColor() { return { ...colorState }; }
+
+/** Изменить цвет кузова/тему салона: сохранить и применить ко всем моделям. */
+export function setCarColor(patch) {
+  const nextRaw = patch && typeof patch === 'object' ? { ...colorState, ...patch, v: 1 } : colorState;
+  colorState = normalizeCarColor(nextRaw);
+  saveCarColor(colorState);
+  for (const slot of colorSlots) applyColorSlot(slot);
+  try { if (current && typeof current.syncColors === 'function') current.syncColors(); } catch { /* ignore */ }
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('chanone-carcolor', { detail: { ...colorState } }));
+    }
+  } catch { /* ignore */ }
+  return { ...colorState };
+}
+
+/** Сброс на дефолт: Кристальный белый + Чёрный (исходный GLB-салон). */
+export function resetCarColor() { return setCarColor({ ...DEFAULT_CAR_COLOR }); }
+
+try {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('storage', e => {
+      if (!e || e.key !== COLOR_STORAGE_KEY) return;
+      colorState = loadCarColor();
+      for (const slot of colorSlots) applyColorSlot(slot);
+      try { if (current && typeof current.syncColors === 'function') current.syncColors(); } catch { /* ignore */ }
+    });
+  }
+} catch { /* ignore */ }
+
 /** 5.59: максимальное качество текстур — анизотропия, мипмапы, SRGB. */
 function tuneCarTextures(model, renderer) {
   let maxAniso = 1;
@@ -586,6 +767,11 @@ function buildHtml() {
     `<button type="button" class="car3d-btn${cls ? ' ' + cls : ''}" data-c3d="${id}" aria-pressed="false">${label}</button>`;
   const bodyBtns = BTN_SPEC.filter(b => !b[2] || b[2] === 'sub').map(b => btn(b[0], b[1], b[2])).join('');
   const lightBtns = BTN_SPEC.filter(b => b[2] === 'light').map(b => btn(b[0], b[1], b[2])).join('');
+  const attr = v => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  const bodySwatches = BODY_COLORS.map(c =>
+    `<button type="button" class="car3d-swatch" role="radio" aria-checked="false" data-c3d-color="body" data-id="${attr(c.id)}" title="${attr(c.name)}" aria-label="${attr(c.name)}"><span class="sw-dot" style="background:${attr(c.hex)}"></span><span class="sw-lbl">${attr(c.short)}</span></button>`).join('');
+  const interiorSwatches = INTERIOR_THEMES.map(t =>
+    `<button type="button" class="car3d-swatch" role="radio" aria-checked="false" data-c3d-color="interior" data-id="${attr(t.id)}" title="${attr(t.name)}" aria-label="${attr(t.name)}"><span class="sw-dot" style="background:${attr(interiorSwatchCss(t))}"></span><span class="sw-lbl">${attr(t.short)}</span></button>`).join('');
   return `
     <div class="car3d-top">
       <button type="button" class="btn sm soft car3d-back" data-c3d="close" aria-label="Назад">‹ Назад</button>
@@ -602,6 +788,14 @@ function buildHtml() {
       </div>
     </div>
     <div class="car3d-panel">
+      <div class="car3d-group">
+        <div class="car3d-group-title">Цвет кузова</div>
+        <div class="car3d-swatches" role="radiogroup" aria-label="Цвет кузова">${bodySwatches}</div>
+      </div>
+      <div class="car3d-group">
+        <div class="car3d-group-title">Салон</div>
+        <div class="car3d-swatches" role="radiogroup" aria-label="Цвет салона">${interiorSwatches}</div>
+      </div>
       <div class="car3d-group">
         <div class="car3d-group-title">Кузов</div>
         <div class="car3d-btns car3d-btns-main">${bodyBtns}</div>
@@ -631,10 +825,20 @@ function createViewer() {
   const retryBtn = root.querySelector('.car3d-retry');
   const btns = {};
   root.querySelectorAll('[data-c3d]').forEach(el => { btns[el.dataset.c3d] = el; });
+  const colorBtns = Array.from(root.querySelectorAll('[data-c3d-color]'));
+  function syncColorButtons() {
+    for (const b of colorBtns) {
+      const on = colorState[b.dataset.c3dColor] === b.dataset.id;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+  }
+  syncColorButtons();
 
   let closed = false;
   let ready = false;
   let disposed = false;
+  let colorSlot = null;
   let resolveReady = null;
   const readyPromise = new Promise(res => { resolveReady = res; });
 
@@ -1042,6 +1246,7 @@ function createViewer() {
             if (isGlow) o.frustumCulled = false;
           });
           tuneCarTextures(model, renderer);
+          colorSlot = registerColorSlot(model, renderer, () => { dirty = true; });
           scene.add(model);
           mixer = new THREE.AnimationMixer(model);
           buildChannels(gltf.animations || []);
@@ -1107,6 +1312,8 @@ function createViewer() {
     try { pointers.clear(); } catch { /* ignore */ }
     try { if (mixer) { mixer.stopAllAction(); if (model) mixer.uncacheRoot(model); } } catch { /* ignore */ }
     mixer = null;
+    try { unregisterColorSlot(colorSlot); } catch { /* ignore */ }
+    colorSlot = null;
     try {
       if (model) {
         scene.remove(model);
@@ -1135,6 +1342,13 @@ function createViewer() {
 
   // --- обработчики UI ---
   root.addEventListener('click', e => {
+    const sw = e.target.closest ? e.target.closest('[data-c3d-color]') : null;
+    if (sw && root.contains(sw)) {
+      const field = sw.dataset.c3dColor;
+      const id = sw.dataset.id;
+      if (field === 'body' || field === 'interior') setCarColor({ [field]: id });
+      return;
+    }
     const el = e.target.closest ? e.target.closest('[data-c3d]') : null;
     if (!el || !root.contains(el)) return;
     const id = el.dataset.c3d;
@@ -1148,6 +1362,8 @@ function createViewer() {
     }
     if (id === 'retry') {
       if (!renderer || !scene) { failText('WebGL недоступен на этом устройстве'); return; }
+      unregisterColorSlot(colorSlot);
+      colorSlot = null;
       if (model) { scene.remove(model); disposeObject(model); model = null; }
       if (mixer) { mixer.stopAllAction(); mixer = null; }
       extras = null;
@@ -1159,7 +1375,7 @@ function createViewer() {
     onButton(id);
   });
 
-  const api = { close, syncState, get closed() { return closed; }, readyPromise, get ready() { return ready; } };
+  const api = { close, syncState, syncColors: syncColorButtons, get closed() { return closed; }, readyPromise, get ready() { return ready; } };
 
   // Отладочное состояние для автотестов (без секретов и без влияния на UI).
   try {
@@ -1175,6 +1391,7 @@ function createViewer() {
         channels: ch, view: { theta: view.theta, phi: view.phi, zoom: view.zoom },
         extras: carExtrasDebug(extras), manualLights: !!manualLights,
         pixelRatio: renderer ? renderer.getPixelRatio() : null, shadows: false,
+        color: colorDebug(),
       };
     };
   } catch { /* ignore */ }
@@ -1361,6 +1578,7 @@ function createHeroViewer() {
   let heroHemi = null;
   let mixer = null;
   let model = null;
+  let colorSlot = null;
   let resizeObs = null;
   let ready = false;
   let loading = false;
@@ -1658,11 +1876,11 @@ function createHeroViewer() {
   function onPageHide() { try { heroSaveViewNow(); } catch { /* ignore */ } }
 
   // --- 5.57: 2D-орбита в hero (азимут 360° + полярный угол с инерцией) ---
-  // Горизонтальный свайп по canvas вращает по горизонтали (theta), вертикальный —
-  // по вертикали (phi: сверху / под углом / снизу-сбоку). touch-action: none (CSS) —
-  // жест, начатый на canvas, всегда вращает авто и не скроллит страницу; жесты вне
-  // canvas работают как раньше. Щипок и колесо в hero отключены; второй палец
-  // отменяет вращение.
+  // 5.74: touch-action: pan-y (CSS) — вертикальный свайп по canvas прокручивает
+  // страницу (iOS Safari/PWA), горизонтальный вращает авто (theta) и захватывает
+  // указатель только после выбора оси; диагональный жест после захвата меняет и phi.
+  // Мышь вращает по двум осям сразу, как раньше. Щипок и колесо в hero отключены;
+  // второй палец отменяет вращение.
   function bindHeroPointer() {
     canvas.addEventListener('pointerdown', e => {
       if (error || !ready) return;
@@ -1676,17 +1894,25 @@ function createHeroViewer() {
         return;
       }
       if (drag) return;
+      const isMouse = e.pointerType === 'mouse';
       drag = {
         id: e.pointerId,
         x: e.clientX, y: e.clientY,
         startX: e.clientX, startY: e.clientY,
         lastT: performance.now(),
         started: false,
+        mouse: isMouse,
+        captured: isMouse,
       };
       velTheta = 0;
       velPhi = 0;
-      try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      try { canvas.classList.add('is-dragging'); } catch { /* ignore */ }
+      // 5.74: mouse rotates immediately; touch waits for the axis lock so a vertical
+      // swipe scrolls the page (hero canvas is touch-action: pan-y) while a horizontal
+      // swipe rotates the car. Only a horizontal drag captures the pointer.
+      if (isMouse) {
+        try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        try { canvas.classList.add('is-dragging'); } catch { /* ignore */ }
+      }
     });
     canvas.addEventListener('pointermove', e => {
       if (!drag || e.pointerId !== drag.id) return;
@@ -1696,6 +1922,21 @@ function createHeroViewer() {
       if (!dx && !dy) return;
       if (!drag.started) {
         if (Math.abs(e.clientX - drag.startX) + Math.abs(e.clientY - drag.startY) < 4) return;
+        if (!drag.mouse) {
+          const totalX = Math.abs(e.clientX - drag.startX);
+          const totalY = Math.abs(e.clientY - drag.startY);
+          // 5.74: vertical gesture on touch = page scroll (do not capture / rotate).
+          if (totalY > totalX * 1.15) {
+            activePointers.delete(e.pointerId);
+            drag = null;
+            try { canvas.classList.remove('is-dragging'); } catch { /* ignore */ }
+            return;
+          }
+          if (totalX < 4) return;
+          drag.captured = true;
+          try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+          try { canvas.classList.add('is-dragging'); } catch { /* ignore */ }
+        }
         drag.started = true;
       }
       drag.x = e.clientX;
@@ -1839,6 +2080,7 @@ function createHeroViewer() {
           if (isGlow) o.frustumCulled = false;
         });
         tuneCarTextures(model, renderer);
+        colorSlot = registerColorSlot(model, renderer, () => { dirty = true; });
         scene.add(model);
         mixer = new THREE.AnimationMixer(model);
         buildHeroChannels(gltf.animations || []);
@@ -1863,6 +2105,8 @@ function createHeroViewer() {
 
   function retryHero() {
     if (!renderer || !scene || !camera) { failHero('3D-модель недоступна (WebGL)', false); return; }
+    try { unregisterColorSlot(colorSlot); } catch { /* ignore */ }
+    colorSlot = null;
     if (model) { try { scene.remove(model); } catch { /* ignore */ } disposeHeroObject(model); model = null; }
     if (mixer) { try { mixer.stopAllAction(); mixer.uncacheRoot(model); } catch { /* ignore */ } mixer = null; }
     extras = null;
@@ -1954,6 +2198,7 @@ function createHeroViewer() {
         extras: carExtrasDebug(extras),
         pixelRatio: renderer ? renderer.getPixelRatio() : null,
         shadows: false,
+        color: colorDebug(),
         stageCount: document.querySelectorAll('.hero-3d-stage').length,
         canvasCount: document.querySelectorAll('.hero-3d-canvas').length,
         view: {

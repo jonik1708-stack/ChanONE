@@ -218,8 +218,6 @@ function parseUriV4(q, raw) {
  * (and the same keys in the query string as ?provision=... / ?prov=4&...).
  * Errors never include the k value; the returned object carries only the
  * normalized {cid, epoch, channelKey(hex)} and no raw URI with k. */
-export const PROVISION_VIN = 'LS4ASE2E6TD020188';
-
 function _provGet(params, key) {
   if (!params) return '';
   if (typeof params.get === 'function') {
@@ -250,7 +248,13 @@ function parseProvisionParams(params, versionOverride) {
   if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xFFFFFFFF) {
     throw v4Error('BAD_PROVISION', 'Некорректный epoch в ссылке активации');
   }
-  return { v: 4, provision: true, kind: 'provision', cid, epoch, channelKey: bytesToHex(kBytes) };
+  const vinRaw = _provGet(params, 'vin').toUpperCase();
+  if (vinRaw && !/^[A-Z0-9]{17}$/.test(vinRaw)) {
+    throw v4Error('BAD_PROVISION', 'Некорректный VIN в ссылке активации');
+  }
+  const out = { v: 4, provision: true, kind: 'provision', cid, epoch, channelKey: bytesToHex(kBytes) };
+  if (vinRaw) out.vin = vinRaw;
+  return out;
 }
 
 /** Strict changan://provision?v=4&cid=...&k=...&e=... parser. */

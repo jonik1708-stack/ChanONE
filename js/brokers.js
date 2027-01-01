@@ -777,6 +777,17 @@ export function unpinBroker() {
  * both (legacy contract). Production teardown uses setLiveBroker(null), which
  * keeps the saved selection.
  */
+/** 5.75: forget the sticky active broker (new cid/provisioning): auto starts from EMQX and scans all. */
+export function resetActiveBroker() {
+  const changed = !!(live || active || pinned);
+  live = null;
+  active = null;
+  pinned = false;
+  persist();
+  if (changed) dispatch('active');
+  return true;
+}
+
 export function setActiveBroker(broker) {
   const next = broker ? normalizeBroker(broker) : null;
   if (!next) {
@@ -1331,6 +1342,7 @@ if (typeof window !== 'undefined') {
     resetToDefaults: resetBrokersToDefaults,
     getActiveBroker,
     getPreferredBroker,
+    resetActiveBroker,
     isBrokerPinned,
     pinBroker,
     unpinBroker,

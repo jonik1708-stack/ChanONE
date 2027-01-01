@@ -174,6 +174,7 @@ const BROKER_CONNECT_BUDGET_MS = 15000;
 /* Parallel HU discovery while the car is silent: every unblocked broker is
    listened to at once (light WSS clients) instead of hopping one at a time. */
 const SCAN_POOL_FRESH_MS = 60000;      // fresh timestamp bound for a non-retained sleeping status marker
+const SCAN_POOL_SWITCH_FRESH_MS = 10000; // 5.76: primary-switch freshness window (replay/old state cannot move primary)
 const SCAN_POOL_KEEPALIVE_S = 60;      // light listeners: one ping per minute
 const SCAN_POOL_RETRY_MIN_MS = 5000;   // failed listener backoff 5..30 s
 const SCAN_POOL_RETRY_MAX_MS = 30000;
@@ -1042,6 +1043,8 @@ class BrokerScanPool {
     const client = entry.client;
     entry.client = null;
     entry.closed = true;
+    entry.open = false;
+    entry.status = 'disconnected';
     if (client) { try { client.close(); } catch {} }
     this.entries.delete(String(entry.broker.id));
   }
@@ -1054,9 +1057,30 @@ class BrokerScanPool {
       broker, client: null, closed: false, open: false,
       backoffMs: 0, retryTimer: null, subscribedAt: 0,
       rx: Promise.resolve(), attempts: 0,
+      status: 'connecting', lastError: '', lastAttemptAt: Date.now(),
     };
     this.entries.set(String(broker.id), entry);
+    try { host._onScanPoolChanged?.(); } catch {}
     this._connect(entry);
+  }
+
+  /** 5.75: per-broker listener connection status for UI (activator-like). */
+  statusList() {
+    const out = [];
+    for (const entry of this.entries.values()) {
+      if (!entry) continue;
+      const connected = !!(entry.open && !entry.closed && entry.client && entry.client.connected);
+      let st = connected ? 'connected'
+        : entry.closed ? 'disconnected'
+        : entry.retryTimer ? 'error'
+        : (entry.status || 'connecting');
+      if (entry.open && !connected) st = 'error';
+      out.push({
+        id: entry.broker.id, name: entry.broker.name || entry.broker.id, host: entry.broker.host || '',
+        status: st, connected: st === 'connected', primary: false, detail: entry.lastError || '',
+      });
+    }
+    return out;
   }
 
   _connect(entry) {
@@ -1067,6 +1091,10 @@ class BrokerScanPool {
     if (host._userClosed || host._emergencyPaused) { this._drop(entry); return; }
     entry.retryTimer = null;
     entry.open = false;
+    entry.status = 'connecting';
+    entry.lastError = '';
+    entry.lastAttemptAt = Date.now();
+    try { host._onScanPoolChanged?.(); } catch {}
     let client = null;
     try {
       client = new MqttWsClient({
@@ -1095,8 +1123,11 @@ class BrokerScanPool {
       .then(() => {
         if (this.stopped || entry.closed || entry.client !== client) return;
         entry.open = true;
+        entry.status = 'connected';
+        entry.lastError = '';
         entry.backoffMs = 0;
         entry.subscribedAt = Date.now();
+        try { host._onScanPoolChanged?.(); } catch {}
         // 5.01: real listening on every other broker: state/status (presence)
         // plus ACK topics so HU state/ACK arriving on any broker is received.
         // QoS 1 for state/ack/cmd-res, QoS 0 for status. Never publish here.
@@ -1106,16 +1137,24 @@ class BrokerScanPool {
         try { client.subscribe(host.topic('status'), 0); } catch {}
         try { host._onScanPoolChanged?.(); } catch {}
       })
-      .catch(() => {
+      .catch(e => {
         if (this.stopped || entry.closed || entry.client !== client) return;
+        entry.status = 'error';
+        entry.lastError = String((e && e.message) || e || '');
         try { host._onScanPoolChanged?.(); } catch {}
         this._scheduleRetry(entry);
       });
   }
 
-  _onStatus(entry, client, s) {
+  _onStatus(entry, client, s, d) {
     if (this.stopped || entry.closed || entry.client !== client) return;
-    if (s === 'closed' || s === 'error') this._scheduleRetry(entry);
+    if (s === 'closed' || s === 'error') {
+      entry.open = false;
+      entry.status = 'error';
+      entry.lastError = String(d || s || '');
+      try { this.host._onScanPoolChanged?.(); } catch {}
+      this._scheduleRetry(entry);
+    }
   }
 
   /** 5.01: watchdog for listener sockets (called while foreground/auto). */
@@ -1322,8 +1361,16 @@ export class MqttTransport extends BaseTransport {
     this._failoverSince = 0;
     this._failoverBrokerId = '';
     this._scanHint = null;
-    this._lastEmittedStateTs = 0; // 5.01: dedupe state from main + listener pool
-    this._emittedStateKeys = new Set(); // 5.01: symmetric boot/seq dedupe (main+listeners+ACK)
+    this._lastEmittedStateTs = 0; // 5.01: dedupe state from main link
+    this._emittedStateKeys = new Set(); // main link boot/seq dedupe (main+ACK)
+    // 5.75: secondary listener seq/dedupe trackers are completely separate from main:
+    // a pool snapshot must never make the main link drop a live state (seq_stale/duplicate).
+    this._secondaryEmittedKeys = new Set();
+    this._secondarySeqByBoot = new Map();
+    this._secondaryFpBroker = new Map(); // 5.76: fingerprint -> secondary broker (replay guard)
+    this._switchedStateKeys = new Set(); // 5.76: snapshots already used to move primary
+    this._openingBrokerId = '';
+    this._lastBrokerFailure = null;
     this._silentProbeTimer = null;
     this._silentProbeActive = false;
     this._silentProbeTries = 0;
@@ -1805,6 +1852,38 @@ export class MqttTransport extends BaseTransport {
     return true;
   }
 
+  /** 5.75: secondary listener dedupe (separate from main trackers). */
+  _acceptSecondaryState(j, ts) {
+    const ntsRaw = Number(ts);
+    const nts = Number.isFinite(ntsRaw) && ntsRaw > 0 ? ntsRaw : 0;
+    const boot = j && j.boot_id ? String(j.boot_id) : '';
+    const seq = j && j.seq != null ? String(j.seq) : '';
+    const key = 'sec|' + (boot && seq ? 's|' + boot + '|' + seq : 't|' + nts);
+    if (!this._secondaryEmittedKeys) this._secondaryEmittedKeys = new Set();
+    if (this._secondaryEmittedKeys.has(key)) return false;
+    this._secondaryEmittedKeys.add(key);
+    while (this._secondaryEmittedKeys.size > 128) {
+      this._secondaryEmittedKeys.delete(this._secondaryEmittedKeys.values().next().value);
+    }
+    return true;
+  }
+
+  /** 5.75: per-broker secondary seq tracker (never touches main _lastSeqByBoot). */
+  _noteSecondarySeq(brokerKey, bootId, seq) {
+    if (!bootId || seq == null) return true;
+    const n = Number(seq);
+    if (!Number.isFinite(n)) return true;
+    if (!this._secondarySeqByBoot) this._secondarySeqByBoot = new Map();
+    const key = String(brokerKey || 'secondary') + '|' + String(bootId);
+    const prev = this._secondarySeqByBoot.get(key);
+    if (prev != null && n <= prev) return false;
+    this._secondarySeqByBoot.set(key, n);
+    while (this._secondarySeqByBoot.size > 24) {
+      this._secondarySeqByBoot.delete(this._secondarySeqByBoot.keys().next().value);
+    }
+    return true;
+  }
+
   /** Дедупликация одинаковых подряд статусов (connected/stale и т.п.). */
   _emitStatus(status, detail = '') {
     const key = status + '|' + detail;
@@ -2050,9 +2129,54 @@ export class MqttTransport extends BaseTransport {
     this._emitStatus('scanning', this._scanPoolStatusDetail());
   }
 
+  _notifyBrokerStatusChanged() {
+    try {
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        const list = this.brokerConnectionsStatus();
+        window.dispatchEvent(new CustomEvent('changan-broker-status', {
+          detail: { connected: list.filter(x => x.status === 'connected').length, total: list.length },
+        }));
+      }
+    } catch { /* ignore */ }
+  }
+
   _onScanPoolChanged() {
+    this._notifyBrokerStatusChanged();
     if (!this._scanPool || this._userClosed) return;
     this._emitScanPoolStatus();
+  }
+
+  /** 5.75: per-broker connection status (main + all parallel listeners) for UI. */
+  brokerConnectionsStatus() {
+    const list = Array.isArray(this.brokers) ? this.brokers : [];
+    const poolMap = new Map();
+    try {
+      const st = this._scanPool && typeof this._scanPool.statusList === 'function' ? this._scanPool.statusList() : [];
+      for (const x of st) poolMap.set(String(x.id), x);
+    } catch { /* ignore */ }
+    const mainId = this.activeBroker ? String(this.activeBroker.id)
+      : (list[this.brokerIndex] ? String(list[this.brokerIndex].id) : '');
+    const mainConnected = !!(this.connected && this.client && this.client.connected);
+    const openingId = this._openingBrokerId ? String(this._openingBrokerId) : '';
+    const fail = this._lastBrokerFailure;
+    const out = [];
+    for (const b of list) {
+      if (!b || !b.id) continue;
+      const id = String(b.id);
+      const isMain = id === mainId;
+      let status = 'disconnected', detail = '';
+      if (isMain) {
+        if (mainConnected) { status = 'connected'; detail = 'primary'; }
+        else if (Number(this._openingBroker) > 0 && (!openingId || openingId === id)) status = 'connecting';
+        else if (fail && String(fail.id) === id && Date.now() - Number(fail.at || 0) < 15000) { status = 'error'; detail = fail.message || ''; }
+        else status = 'disconnected';
+      } else if (poolMap.has(id)) {
+        const ps = poolMap.get(id);
+        status = ps.status; detail = ps.detail || '';
+      }
+      out.push({ id: b.id, name: b.name || b.id, host: b.host || '', status, connected: status === 'connected', primary: isMain && mainConnected, detail });
+    }
+    return out;
   }
 
   /** Start/refresh the all-broker listener pool. Returns true when it runs. */
@@ -2126,6 +2250,9 @@ export class MqttTransport extends BaseTransport {
     if (!this.autoBrokerSelect || !this._isForeground()) return false;
     if (Number(this._openingBroker) > 0) return false;
     if (isBrokerBlocked(broker)) return false;
+    // 5.76 (red-team S1): a live/fresh main link is never moved by another broker's
+    // state (replay-relay cannot cause ping-pong or disrupt pending commands).
+    if (this.connected && this.onlineNow()) return false;
     const cur = this.activeBroker;
     if (cur && (String(cur.id) === String(broker.id)
         || (String(cur.host || '').toLowerCase() === String(broker.host || '').toLowerCase()
@@ -2146,8 +2273,9 @@ export class MqttTransport extends BaseTransport {
     if (!shape.ok) return false;
     const s = j.state && typeof j.state === 'object' && !Array.isArray(j.state) ? j.state : null;
     const ts = payloadTs(j, s);
-    const fresh = !!ts && Date.now() - ts <= SCAN_POOL_FRESH_MS;
-    if (!fresh) return false;
+    // 5.76: switch only on a genuinely fresh snapshot (<=10 s), never on an old
+    // copied state from another broker, and never twice for the same snapshot.
+    if (!this._scanSwitchAllowed(j, ts, broker)) return false;
     if (suffix === 'status') {
       if (j.online === false) {
         const reason = String(j.reason || '').toLowerCase();
@@ -2167,6 +2295,8 @@ export class MqttTransport extends BaseTransport {
     }
     if (this._userClosed || this._emergencyPaused || !this.autoBrokerSelect || !this._isForeground()) return false;
     if (Number(this._openingBroker) > 0) return false;
+    if (this.connected && this.onlineNow()) return false;
+    if (!this._scanSwitchAllowed(j, ts, broker)) return false;
     const idx = this.brokers.findIndex(b => b && (String(b.id) === String(broker.id)
       || (String(b.host || '').toLowerCase() === String(broker.host || '').toLowerCase()
         && Number(b.ws_port) === Number(broker.ws_port))));
@@ -2188,6 +2318,7 @@ export class MqttTransport extends BaseTransport {
     try {
       await this._openBroker(target);
       if (this.connected && this.client?.connected) {
+        this._rememberScanSwitch(j, ts);
         this._resetMainFailover();
         this._maybeStartBrokerScanPool();
         return true;
@@ -2212,6 +2343,90 @@ export class MqttTransport extends BaseTransport {
    * read-only (secondary:true; no _noteHuBroker, no rolling/security hooks, no
    * outbound publications). Status/LWT without a fresh signal stays a hint.
    */
+  /** 5.75: retry a pending scan-pool switch after the 5 s rate-limit / opening guard. */
+  _armPendingScanSwitch(delay) {
+    if (this._scanSwitchTimer) return;
+    this._scanSwitchTimer = setTimeout(async () => {
+      this._scanSwitchTimer = null;
+      const p = this._pendingScanFound;
+      this._pendingScanFound = null;
+      if (!p || this._userClosed || this._emergencyPaused || !this.autoBrokerSelect || !this._isForeground()) return;
+      let ok = false;
+      try { ok = await this._switchMainToScanBroker(p.broker, p.topic, p.suffix, p.payload, p.meta, p.parsed, p.guard); } catch { ok = false; }
+      if (!ok && (Number(p.tries) || 0) < 2 && !this._userClosed && !this._emergencyPaused && this.autoBrokerSelect && this._isForeground()) {
+        p.tries = (Number(p.tries) || 0) + 1;
+        p.guard = null;
+        this._pendingScanFound = p;
+        this._armPendingScanSwitch(1000);
+      }
+    }, Math.max(50, Number(delay) || 0));
+  }
+
+  /** 5.76: snapshot fingerprint for primary-switch replay protection. */
+  _scanSwitchFingerprint(j, ts) {
+    const boot = j && j.boot_id ? String(j.boot_id) : '';
+    const seq = j && j.seq != null ? String(j.seq) : '';
+    const nts = Number(ts) || 0;
+    if (boot && seq) return 's|' + boot + '|' + seq;
+    if (nts > 0) return 't|' + nts;
+    return '';
+  }
+
+  _rememberScanSwitch(j, ts) {
+    const fp = this._scanSwitchFingerprint(j, ts);
+    if (!fp) return;
+    if (!this._switchedStateKeys) this._switchedStateKeys = new Set();
+    this._switchedStateKeys.add(fp);
+    while (this._switchedStateKeys.size > 128) {
+      this._switchedStateKeys.delete(this._switchedStateKeys.values().next().value);
+    }
+  }
+
+  /** True when the snapshot was already applied on main or from another listener. */
+  _scanSwitchIsReplay(j, ts, broker) {
+    const fp = this._scanSwitchFingerprint(j, ts);
+    if (!fp) return false;
+    if (this._switchedStateKeys && this._switchedStateKeys.has(fp)) return true;
+    if (this._emittedStateKeys && this._emittedStateKeys.has(fp)) return true;
+    const src = String((broker && (broker.id || broker.host)) || '');
+    if (this._secondaryFpBroker && this._secondaryFpBroker.has(fp)) {
+      const prev = this._secondaryFpBroker.get(fp);
+      if (!src || prev !== src) return true;
+    }
+    return false;
+  }
+
+  /** 5.76: candidate is allowed to move primary only when main is not live/fresh,
+   *  the snapshot is fresh (<=10 s) and was not already applied/relayed elsewhere. */
+  _scanSwitchAllowed(j, ts, broker, opts = {}) {
+    const nts = Number(ts) || 0;
+    if (!(nts > 0)) return false;
+    const age = Date.now() - nts;
+    if (age < -5000 || age > SCAN_POOL_SWITCH_FRESH_MS) return false;
+    if (!opts.ignoreMainOnline && this.connected && this.onlineNow()) return false;
+    if (this._scanSwitchIsReplay(j, nts, broker)) return false;
+    return true;
+  }
+
+  _scheduleScanSwitchRetry(broker, topic, suffix, payload, meta = {}, parsed = null, guard = null) {
+    if (!broker || this._userClosed || this._emergencyPaused || !this.autoBrokerSelect || !this._isForeground()) return false;
+    if (isBrokerBlocked(broker)) return false;
+    // 5.76: never schedule a retry for a replay/old snapshot or while main is live.
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const ps = parsed.state && typeof parsed.state === 'object' && !Array.isArray(parsed.state) ? parsed.state : null;
+    const pts = payloadTs(parsed, ps);
+    if (!this._scanSwitchAllowed(parsed, pts, broker)) return false;
+    const cur = this.activeBroker;
+    if (cur && (String(cur.id) === String(broker.id)
+      || (String(cur.host || '').toLowerCase() === String(broker.host || '').toLowerCase()
+        && Number(cur.ws_port) === Number(broker.ws_port)))) return false;
+    if (this._pendingScanFound && String(this._pendingScanFound.broker && this._pendingScanFound.broker.id) === String(broker.id) && this._scanSwitchTimer) return true;
+    this._pendingScanFound = { broker, topic, suffix, payload, meta, parsed, guard, tries: 0 };
+    const wait = Math.max(250, SCAN_POOL_SWITCH_MIN_MS - (Date.now() - (Number(this._lastBrokerSwitchAt) || 0)) + 100);
+    this._armPendingScanSwitch(wait);
+    return true;
+  }
+
   async _onScanPoolFound(broker, topic, payload, meta = {}, parsed = null, guard = null) {
     if (!broker || this._userClosed || this._emergencyPaused) return false;
     if (meta && meta.retain === true) return false;
@@ -2238,6 +2453,10 @@ export class MqttTransport extends BaseTransport {
     if (isState || isStatus) {
       const switched = await this._switchMainToScanBroker(broker, topic, suffix, payload, meta, parsed, guard);
       if (switched) return true;
+      // 5.75: rate-limit/opening must only postpone the primary switch, never drop it.
+      if (isState && parsed && typeof parsed === 'object') {
+        this._scheduleScanSwitchRetry(broker, topic, suffix, payload, meta, parsed, guard);
+      }
     }
     if (!isState && !isAck) return false;
     try {
@@ -2904,7 +3123,9 @@ export class MqttTransport extends BaseTransport {
       this.online = false;
       this._lost = true;
       this.activeBroker = null;
+      this._lastBrokerFailure = { id: broker && broker.id ? String(broker.id) : '', at: Date.now(), message: String(d || s || '') };
       try { setLiveBroker(null); } catch {} // keep the saved preference
+      this._notifyBrokerStatusChanged();
       this._callConfirmHook('handleDisconnect', d || 'mqtt_close');
       this._failPending('MQTT-соединение потеряно: команда не подтверждена');
       this._emitStatus(s === 'error' ? 'lost' : 'closed', d);
@@ -2922,10 +3143,17 @@ export class MqttTransport extends BaseTransport {
     // Re-entrancy guard: post-open hooks publish commands synchronously while
     // this open is still finishing; they must never hop/close the new client.
     this._openingBroker = (Number(this._openingBroker) || 0) + 1;
+    this._openingBrokerId = broker && broker.id ? String(broker.id) : '';
+    this._notifyBrokerStatusChanged();
     try {
       return await this._openBrokerImpl(broker, budgetMs);
+    } catch (e) {
+      this._lastBrokerFailure = { id: broker && broker.id ? String(broker.id) : '', at: Date.now(), message: String((e && e.message) || e || '') };
+      throw e;
     } finally {
       this._openingBroker = Math.max(0, (Number(this._openingBroker) || 1) - 1);
+      if (this._openingBroker === 0) this._openingBrokerId = '';
+      this._notifyBrokerStatusChanged();
     }
   }
 
@@ -2979,8 +3207,10 @@ export class MqttTransport extends BaseTransport {
     // 4.99: the main broker is sticky and persisted on every successful open
     // (CONNACK), not only after the car answers; pinned flag is untouched.
     this.activeBroker = broker;
+    this._lastBrokerFailure = null;
     try { setLiveBroker(broker); } catch {}
     try { rememberBroker(broker); } catch {}
+    this._notifyBrokerStatusChanged();
     this._resetMainFailover();
     // Rate limit for the scan pool: at most one main switch per 5 s.
     this._lastBrokerSwitchAt = Date.now();
@@ -3538,15 +3768,52 @@ export class MqttTransport extends BaseTransport {
     if (suffix === 'state' || topic.endsWith('/state')) {
       const s = j.state && typeof j.state === 'object' && !Array.isArray(j.state) ? j.state : j;
       if (!s || typeof s !== 'object' || Array.isArray(s)) return;
-      // seq/boot_id: устаревший retained (после реконнекта/смены брокера) не перетирает
-      // свежие данные. Трекер переживает реконнект (conn_always/agent_14).
+      const ts = payloadTs(j, s);
+      if (secondary) {
+        // 5.75: secondary listener state uses its own per-broker seq/dedupe
+        // trackers and NEVER writes main _lastSeqByBoot/_emittedStateKeys/
+        // _lastEmittedStateTs (the main link must accept live snapshots even
+        // if a pool listener already saw the same boot_id/seq).
+        const secBroker = String((this._scanHint && this._scanHint.brokerId) || meta.brokerId || meta.brokerHost || 'secondary');
+        if (j.boot_id && j.seq != null && !this._noteSecondarySeq(secBroker, j.boot_id, j.seq)) {
+          try { __ccLogTr('state', 'discarded', { reason: 'secondary_seq_stale', topic, boot_id: j.boot_id, seq: j.seq, ts: ts || 0, listener: secBroker }); } catch { /* logging only */ }
+          return;
+        }
+        try {
+          __ccLogTr('mqtt', 'state_rx', {
+            topic, suffix, live, ts: ts || 0, age_ms: ts ? Date.now() - ts : null,
+            boot_id: j.boot_id || '', seq: j.seq ?? null, sleeping: j.sleeping === true,
+            keys: Object.keys(s).slice(0, 70), state: s, broker: __ccBrokerTr(this.activeBroker), secondary: true,
+          });
+        } catch { /* logging only */ }
+        if (!fresh(ts)) {
+          try { __ccLogTr('state', 'discarded', { reason: 'stale_ts', topic, ts: ts || 0, age_ms: ts ? Date.now() - ts : null, live, secondary: true }); } catch { /* logging only */ }
+          return;
+        }
+        if (!this._acceptSecondaryState(j, ts)) {
+          try { __ccLogTr('state', 'discarded', { reason: 'secondary_duplicate', topic, ts: ts || 0, boot_id: j.boot_id || '', seq: j.seq ?? null, listener: secBroker }); } catch { /* logging only */ }
+          return;
+        }
+        const secFp = this._scanSwitchFingerprint(j, ts);
+        if (secFp) {
+          if (!this._secondaryFpBroker) this._secondaryFpBroker = new Map();
+          this._secondaryFpBroker.set(secFp, secBroker);
+          while (this._secondaryFpBroker.size > 128) this._secondaryFpBroker.delete(this._secondaryFpBroker.keys().next().value);
+        }
+        // 5.01: live state from a parallel listener on another broker is merged
+        // into the app state ONLY (read-only): no sticky-main switch, no wake
+        // target, no rolling/security hooks, no outbound publications, no main
+        // offline/sleep bookkeeping.
+        this.emitState(s, { secondary: true });
+        return;
+      }
+      // seq/boot_id: main link tracker (secondary listeners never touch it).
       if (j.boot_id && j.seq != null) {
         if (!this._noteSeq(j.boot_id, j.seq)) {
           try { __ccLogTr('state', 'discarded', { reason: 'seq_stale', topic, boot_id: j.boot_id, seq: j.seq, ts: payloadTs(j, s) || 0, live }); } catch { /* logging only */ }
           return;
         }
       }
-      const ts = payloadTs(j, s);
       try {
         __ccLogTr('mqtt', 'state_rx', {
           topic, suffix, live, ts: ts || 0, age_ms: ts ? Date.now() - ts : null,
@@ -3559,22 +3826,9 @@ export class MqttTransport extends BaseTransport {
         if (!secondary) this._markStale(ts);
         return;
       }
-      // 5.01 audit: symmetric dedupe for main link AND parallel listeners
-      // (same boot_id+seq, or same/older ts when no seq): a state already
-      // applied from a listener is not processed/emitted again by main/another
-      // listener, while distinct seq in the same second stays valid.
+      // 5.01 audit: symmetric dedupe for main link and ACK snapshots.
       if (!this._acceptStateEmission(j, ts)) {
-        try { __ccLogTr('state', 'discarded', { reason: secondary ? 'secondary_duplicate' : 'duplicate', topic, ts: ts || 0, boot_id: j.boot_id || '', seq: j.seq ?? null, live, listener: secondary ? (this._scanHint && this._scanHint.brokerId) : undefined }); } catch { /* logging only */ }
-        return;
-      }
-      // 5.01: live state from a parallel listener on another broker is merged
-      // into the app state ONLY (read-only): no sticky-main switch, no wake
-      // target, no rolling/security hooks, no outbound publications, no main
-      // offline/sleep bookkeeping.
-      if (secondary) {
-        // meta.secondary tells the app this state came from a read-only
-        // listener: merge/UI only, no command automation (auto-climate etc.).
-        this.emitState(s, { secondary: true });
+        try { __ccLogTr('state', 'discarded', { reason: 'duplicate', topic, ts: ts || 0, boot_id: j.boot_id || '', seq: j.seq ?? null, live }); } catch { /* logging only */ }
         return;
       }
       // Зажигание из state: сон не снимаем от check-in state спящей машины (PH-2).
@@ -3760,10 +4014,14 @@ export class MqttTransport extends BaseTransport {
       // applying their state as current.
       if (freshState && (correlated || j.cmd === 'get_state' || j.action === 'get_state')) {
         const __fts = payloadTs(j, freshState);
-        // Symmetric dedupe: an ACK snapshot already applied by state/listener
-        // or another ACK path is not emitted twice.
-        if (this._acceptStateEmission({ ...j, ...freshState }, __fts)) {
-          this.emitState(freshState, secondary ? { secondary: true } : null);
+        // 5.75: secondary ACK snapshots use their own dedupe tracker and never
+        // poison the main link's seq/state trackers.
+        if (secondary) {
+          if (this._acceptSecondaryState({ ...j, ...freshState }, __fts)) {
+            this.emitState(freshState, { secondary: true });
+          }
+        } else if (this._acceptStateEmission({ ...j, ...freshState }, __fts)) {
+          this.emitState(freshState, null);
         }
       }
       if (!secondary && live) this._noteHuBroker(j, freshState, suffix);
@@ -8430,6 +8688,13 @@ export class TransportManager {
       : (this.current instanceof MqttTransport ? this.current : null);
     if (!net || typeof net.quarantineBrokerAndNotify !== 'function') return false;
     return net.quarantineBrokerAndNotify(brokerOrId, reason);
+  }
+
+  /** 5.75: per-broker connection statuses for settings/status UI. */
+  brokerStatuses() {
+    const t = this._mqttTransport();
+    if (!t || typeof t.brokerConnectionsStatus !== 'function') return [];
+    try { return t.brokerConnectionsStatus(); } catch { return []; }
   }
 
   /** First MQTT leg (primary, secondary or current). */
