@@ -138,7 +138,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, X-VIN, X-TS, X-NONCE, X-DATA, X-Channel-Code, X-Channel-Signature")
+                         "Content-Type, X-Chan-V, X-Chan-Cid, X-Chan-Epoch, X-Chan-TS, X-Chan-Nonce, X-Chan-Env")
+        self.send_header("Access-Control-Expose-Headers",
+                         "X-Chan-V, X-Chan-Cid, X-Chan-Epoch, X-Chan-TS, X-Chan-Nonce, X-Chan-Env")
         self.send_header("Cache-Control", "no-store, max-age=0")
         self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
@@ -166,16 +168,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or 0)
         body = self.rfile.read(length) if length else None
         req = urllib.request.Request(target, data=body, method=self.command)
-        for name in ("Content-Type", "Accept", "X-VIN", "X-TS", "X-NONCE", "X-DATA",
-                     "X-Channel-Code", "X-Channel-Signature"):
+        for name in ("Content-Type", "Accept", "X-Chan-V", "X-Chan-Cid", "X-Chan-Epoch",
+                     "X-Chan-TS", "X-Chan-Nonce", "X-Chan-Env"):
             value = self.headers.get(name)
             if value:
                 req.add_header(name, value)
+        chan_hdrs = ("X-Chan-V", "X-Chan-Cid", "X-Chan-Epoch", "X-Chan-TS",
+                     "X-Chan-Nonce", "X-Chan-Env")
         try:
             with urllib.request.urlopen(req, timeout=12) as resp:
                 data = resp.read()
                 self.send_response(resp.status)
                 self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json; charset=utf-8"))
+                for name in chan_hdrs:
+                    value = resp.headers.get(name)
+                    if value:
+                        self.send_header(name, value)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -183,6 +191,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             data = exc.read() or json.dumps({"ok": False, "error": str(exc)}).encode()
             self.send_response(exc.code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            for name in chan_hdrs:
+                value = exc.headers.get(name) if exc.headers is not None else None
+                if value:
+                    self.send_header(name, value)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

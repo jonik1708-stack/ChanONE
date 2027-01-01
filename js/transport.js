@@ -72,11 +72,20 @@ function licenseAllows(action) {
 const nativeHttp = typeof window !== 'undefined' ? window.AndroidHttp : null;
 const nativeHttpPending = new Map();
 if (typeof window !== 'undefined') {
-  window.__ccHttpResult = (id, status, body) => {
+  // 5.72: 4th arg = response headers JSON (allow-listed X-Chan-* from the native
+  // bridge) so the phone can verify the encrypted HTTP response envelope.
+  window.__ccHttpResult = (id, status, body, headersJson) => {
     const p = nativeHttpPending.get(String(id));
     if (!p) return;
     nativeHttpPending.delete(String(id));
-    p({ status: Number(status), body: String(body ?? '') });
+    let headers = {};
+    if (headersJson != null) {
+      try {
+        const h = typeof headersJson === 'string' ? JSON.parse(headersJson) : headersJson;
+        if (h && typeof h === 'object' && !Array.isArray(h)) headers = h;
+      } catch { headers = {}; }
+    }
+    p({ status: Number(status), body: String(body ?? ''), headers });
   };
 }
 let nativeHttpSeq = 0;
@@ -600,6 +609,125 @@ export async function httpEnvelopeHeaders(carOrKs, method, path, bodyObj = null,
   return httpEnvelopeHeadersV4(ks, method, path, bodyObj, opts);
 }
 
+/** Case-insensitive header lookup for plain objects and browser Headers. */
+function httpHeaderGet(headers, name) {
+  if (!headers) return '';
+  try {
+    if (typeof headers.get === 'function') {
+      const v = headers.get(name);
+      if (v != null) return String(v);
+      // Fallback: some Headers mocks are case-sensitive; scan entries below.
+    }
+  } catch { /* ignore */ }
+  const low = String(name).toLowerCase();
+  try {
+    if (typeof headers.forEach === 'function' && typeof headers.get !== 'function') {
+      let out = '';
+      headers.forEach((v, k) => { if (String(k).toLowerCase() === low) out = String(v ?? ''); });
+      return out;
+    }
+    if (typeof headers.forEach === 'function') {
+      let out = '';
+      headers.forEach((v, k) => { if (String(k).toLowerCase() === low) out = String(v ?? ''); });
+      if (out !== '') return out;
+    }
+  } catch { /* ignore */ }
+  for (const k of Object.keys(headers || {})) {
+    if (String(k).toLowerCase() === low) return String(headers[k] ?? '');
+  }
+  return '';
+}
+
+/**
+ * v4 HTTP response verification (contract §4.6): responses MUST be encrypted
+ * with k_http_enc (AAD `ChanONE-v4|http|RESP|<path>|cid|epoch|ts|nonce`) and
+ * signed with k_http_mac. HU 1.67.72+ sends the envelope in `X-Chan-Env`
+ * (b64url JSON) plus matching X-Chan-V/Cid/Epoch/TS/Nonce headers; a newer HU
+ * may also put the envelope in the body. Plaintext bodies are accepted ONLY
+ * for GET /v4/ping (liveness, no secrets); everything else fails closed.
+ */
+export async function verifyHttpResponseV4(ks, path, status, plainBody, respHeaders, opts = {}) {
+  const barePath = String(path || '/').split('?')[0] || '/';
+  const method = String(opts.method || 'GET').toUpperCase();
+  const isPing = (method === 'GET' && /\/v4\/ping$/.test(barePath))
+    || (method === 'GET' && barePath === '/ping');
+  let bodyJson = null;
+  try { bodyJson = plainBody ? JSON.parse(plainBody) : null; } catch { bodyJson = null; }
+  const vH = httpHeaderGet(respHeaders, 'X-Chan-V').trim();
+  const envH = httpHeaderGet(respHeaders, 'X-Chan-Env').trim();
+  const cidH = httpHeaderGet(respHeaders, 'X-Chan-Cid').trim();
+  const epochH = httpHeaderGet(respHeaders, 'X-Chan-Epoch').trim();
+  const tsH = httpHeaderGet(respHeaders, 'X-Chan-TS').trim();
+  const nonceH = httpHeaderGet(respHeaders, 'X-Chan-Nonce').trim();
+
+  if (isPing && !envH) {
+    if (!bodyJson || typeof bodyJson !== 'object' || Array.isArray(bodyJson)) {
+      throw v4Error('BAD_RESPONSE', 'HTTP v4: /v4/ping вернул не JSON');
+    }
+    if (bodyJson.v != null && Number(bodyJson.v) !== 4) {
+      throw v4Error('LEGACY_V3', 'HTTP v4: /v4/ping отвечает не по протоколу v4');
+    }
+    return bodyJson;
+  }
+  if (!ks || !ks.cid || !ks.k_http_enc) throw v4Error('BAD_KEYSET', 'HTTP v4: нет ключей канала');
+
+  let env = null;
+  if (envH) {
+    let raw;
+    try { raw = b64uDec(envH); } catch { throw v4Error('BAD_ENV_HEADER', 'HTTP v4: некорректный X-Chan-Env (base64url)'); }
+    let txt;
+    try {
+      if (typeof TextDecoder !== 'undefined') txt = new TextDecoder().decode(raw);
+      else {
+        let s = '';
+        for (let i = 0; i < raw.length; i++) s += String.fromCharCode(raw[i]);
+        txt = decodeURIComponent(escape(s));
+      }
+    } catch { throw v4Error('BAD_ENV_HEADER', 'HTTP v4: некорректный X-Chan-Env (UTF-8)'); }
+    try { env = JSON.parse(txt); } catch { throw v4Error('BAD_ENV_HEADER', 'HTTP v4: X-Chan-Env не JSON'); }
+  } else if (bodyJson && Number(bodyJson.v) === 4 && bodyJson.alg === 'A256GCM'
+    && typeof bodyJson.ct === 'string' && typeof bodyJson.iv === 'string') {
+    env = bodyJson;
+  } else {
+    throw v4Error('PLAINTEXT_RESPONSE', 'HTTP v4: ответ ГУ без зашифрованного конверта (X-Chan-Env) отклонён');
+  }
+  if (!env || typeof env !== 'object' || Array.isArray(env)) {
+    throw v4Error('BAD_ENVELOPE', 'HTTP v4: некорректный конверт ответа');
+  }
+  // Header consistency: X-Chan-* headers must match the envelope and this channel.
+  if (vH || cidH || epochH || tsH || nonceH) {
+    if (vH !== '4') throw v4Error('BAD_HEADER', 'HTTP v4: X-Chan-V ответа не 4');
+    if (cidH && cidH.toLowerCase() !== String(env.cid || '').toLowerCase()) {
+      throw v4Error('BAD_HEADER', 'HTTP v4: X-Chan-Cid не совпал с конвертом ответа');
+    }
+    if (epochH && Number(epochH) !== Number(env.e)) {
+      throw v4Error('BAD_HEADER', 'HTTP v4: X-Chan-Epoch не совпал с конвертом ответа');
+    }
+    if (tsH && Number(tsH) !== Number(env.ts)) {
+      throw v4Error('BAD_HEADER', 'HTTP v4: X-Chan-TS не совпал с конвертом ответа');
+    }
+    if (nonceH && nonceH !== String(env.nonce || '')) {
+      throw v4Error('BAD_HEADER', 'HTTP v4: X-Chan-Nonce не совпал с конвертом ответа');
+    }
+  }
+  if (String(env.cid || '').toLowerCase() !== String(ks.cid).toLowerCase()
+    || Number(env.e) !== Number(ks.epoch)) {
+    throw v4Error('BAD_ENVELOPE', 'HTTP v4: конверт ответа от чужого канала/epoch');
+  }
+  let pt;
+  try {
+    pt = await httpDecryptResponseV4(ks, barePath, env, opts);
+  } catch (e) {
+    throw v4Error(e?.code || 'BAD_RESPONSE', 'HTTP v4: зашифрованный ответ ГУ не прошёл проверку: ' + (e?.message || e));
+  }
+  if (!pt || typeof pt !== 'object' || Array.isArray(pt)) {
+    throw v4Error('BAD_RESPONSE', 'HTTP v4: расшифрованный ответ не JSON-объект');
+  }
+  if (pt.m != null && String(pt.m) !== 'RESP') throw v4Error('BAD_RESPONSE', 'HTTP v4: в ответе не m=RESP');
+  if (pt.u != null && String(pt.u) !== barePath) throw v4Error('BAD_RESPONSE', 'HTTP v4: путь ответа не совпал');
+  return pt;
+}
+
 export class HttpTransport extends BaseTransport {
   constructor(cfg, h) {
     super(cfg, h);
@@ -655,6 +783,7 @@ export class HttpTransport extends BaseTransport {
     }
     const url = this._url(path);
     let text, status, ok;
+    let respHeaders = {};
     if (nativeHttp) {
       const reqTimeout = Math.max(1000, Number(opts.timeout) || 13000);
       // The native bridge readTimeout is 12 s by default: tell it the budget
@@ -665,6 +794,7 @@ export class HttpTransport extends BaseTransport {
       text = r.body;
       status = r.status;
       ok = status >= 200 && status < 400;
+      respHeaders = r.headers || {};
     } else {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), opts.timeout || 7000);
@@ -680,6 +810,7 @@ export class HttpTransport extends BaseTransport {
         text = await res.text();
         status = res.status;
         ok = res.ok;
+        respHeaders = res.headers;
       } finally {
         clearTimeout(timer);
       }
@@ -690,20 +821,18 @@ export class HttpTransport extends BaseTransport {
       try { __ccLogTr('http', 'error_status', { path, method, status, native: !!nativeHttp, error: String(json?.error || String(text || '').slice(0, 120)) }); } catch { /* logging only */ }
       throw new Error(`HTTP ${status}: ${json?.error || String(text).slice(0, 120)}`);
     }
-    if (!json || typeof json !== 'object') {
-      try { __ccLogTr('http', 'error_non_json', { path, method, status, bytes: text ? text.length : 0 }); } catch { /* logging only */ }
-      throw new Error('ГУ вернул не JSON');
+    // v4: every non-ping response MUST carry a valid AEAD+HMAC envelope
+    // (X-Chan-Env header or v4 envelope body). Plaintext responses fail closed;
+    // plaintext error bodies are only used for the thrown HTTP <status> above.
+    try {
+      json = await verifyHttpResponseV4(this.ks, barePath, status, text, respHeaders, { method });
+    } catch (e) {
+      try { __ccLogTr('http', 'response_verify_failed', { path, method, status, error: e?.code || '', message: e?.message || String(e) }); } catch { /* logging only */ }
+      const err = new Error(e?.message || 'HTTP v4: ответ ГУ не прошёл проверку');
+      err.code = e?.code || 'RESPONSE_VERIFY_FAILED';
+      throw err;
     }
-    // v4: encrypted response envelope (AAD uses method RESP + path).
-    if (this.ks && Number(json.v) === 4 && json.alg === 'A256GCM' && typeof json.ct === 'string' && typeof json.iv === 'string') {
-      try {
-        json = await httpDecryptResponseV4(this.ks, barePath, json);
-      } catch (e) {
-        try { __ccLogTr('http', 'response_decrypt_failed', { path, method, error: e?.message || String(e) }); } catch { /* logging only */ }
-        throw new Error('HTTP v4: некорректный зашифрованный ответ ГУ: ' + (e?.message || e));
-      }
-    }
-    try { __ccLogTr('http', 'response', { path, method, status, native: !!nativeHttp, bytes: text ? text.length : 0 }); } catch { /* logging only */ }
+    try { __ccLogTr('http', 'response', { path, method, status, native: !!nativeHttp, bytes: text ? text.length : 0, encrypted: true }); } catch { /* logging only */ }
     return json;
   }
 
@@ -3387,7 +3516,7 @@ export class MqttTransport extends BaseTransport {
     }
     // v4 ACK signature (if present) must verify with k_ack: wrong sig is rejected.
     if ((suffix === 'ack' || suffix === 'cmd/res') && j && typeof j.sig === 'string' && j.sig && this.ks) {
-      const rid = j.req_id || j.requestId;
+      const rid = j.req_id || j.requestId || '';
       const status = j.status != null ? j.status : (j.result != null ? j.result : '');
       if (!verifyAckSig(this.ks, rid, status, j.ts, j.sig)) {
         try { __ccLogTr('mqtt', 'ack_sig_rejected', { topic, req_id: rid }); } catch { /* logging only */ }
@@ -8508,65 +8637,91 @@ export class V4PairingClient {
       await client.connect();
       if (ctl.aborted) throw new Error('aborted');
       try { client.subscribe(topic, 1); } catch { /* publish still possible */ }
-      await sleep(120);
+      await sleep(150);
       if (ctl.aborted) throw new Error('aborted');
-      const publish = (msg) => client.publish(topic, JSON.stringify(msg), 1);
-      return await this._exchange(info, q, publish, ctl);
+      const publish = (msg) => {
+        if (ctl.aborted) throw new Error('aborted');
+        client.publish(topic, JSON.stringify(msg), 1);
+      };
+      return await this._exchange(info, q, publish, ctl, 'mqtt');
     } finally {
       try { client.close(); } catch {}
       clients.delete(client);
     }
   }
 
-  async _exchange(info, q, publish, ctl) {
-    let route = info.route;
-    let code = info.code;
+  /** Shared pairing state machine for one transport (MQTT or HTTP). */
+  async _exchange(info, q, publish, ctl, via) {
+    const route = info.route;
+    const code = info.code;
     let a = info.a;
     let expMs = info.expMs;
     let huName = info.huName || '';
+    const checkAbort = () => { if (ctl.aborted) throw new Error('aborted'); };
     if (info.manual || !a) {
+      checkAbort();
       publish(buildPairProbe(info.routeHex, Date.now()));
       info.onProgress?.('probe', {});
-      const ann = await q.waitMatch(
-        (j) => (Number(j.v) === 4 && j.t === 'pair_announce' && String(j.route || '').toLowerCase() === info.routeHex) ? j : null,
-        Math.min(10000, Math.max(2000, expMs ? expMs - Date.now() : 10000)));
-      const va = validatePairAnnounce(ann, info.routeHex, Date.now());
+      let ann;
+      try {
+        const announceMs = Math.max(200, Number(info.announceTimeoutMs) || 12000);
+        ann = await q.waitMatch(
+          (j) => (Number(j.v) === 4 && j.t === 'pair_announce' && String(j.route || '').toLowerCase() === info.routeHex) ? j : null,
+          Math.min(announceMs, Math.max(250, expMs ? expMs - Date.now() : announceMs)));
+      } catch (e) {
+        throw v4Error('PAIR_ANNOUNCE_TIMEOUT', 'ГУ не ответил на pair_probe (pair_announce). Ручной код требует обновлённого ГУ (1.67.73+); если ГУ старее — используйте QR');
+      }
+      const va = validatePairAnnounce(ann.msg, info.routeHex, Date.now());
       a = va.a;
       expMs = va.expMs;
       huName = va.huName || huName;
       info.onProgress?.('announce', { huName });
       if (expMs && Date.now() > expMs) throw new Error('окно привязки истекло');
     }
-    if (ctl.aborted) throw new Error('aborted');
+    checkAbort();
     const session = await phonePairStart(
       { route, code, a, expMs },
       { name: info.phoneName, nowMs: Date.now() });
+    checkAbort();
     publish(session.hello);
     info.onProgress?.('hello', {});
     const ch = await q.waitMatch(
       (j) => (Number(j.v) === 4 && j.t === 'pair_challenge' && String(j.route || '').toLowerCase() === info.routeHex) ? j : null,
       15000);
     const chInfo = await session.onChallenge(ch.msg);
-    if (ctl.aborted) throw new Error('aborted');
+    checkAbort();
     info.onProgress?.('challenge', { sas: chInfo.sas, phoneName: chInfo.phoneName, huName });
     const confirm = session.confirm();
+    checkAbort();
     publish(confirm);
     info.onProgress?.('confirmed', { sas: chInfo.sas });
-    const timeoutTransfer = Math.min(150000, Math.max(5000, (expMs || Date.now() + 30000) - Date.now() + 10000));
+    const timeoutTransfer = Math.min(150000, Math.max(6000, (expMs || Date.now() + 30000) - Date.now() + 10000));
     const tr = await q.waitMatch(
       (j) => (Number(j.v) === 4 && j.t === 'pair_transfer' && (!j.route || String(j.route).toLowerCase() === info.routeHex)) ? j : null,
       timeoutTransfer);
     const ack = await session.onTransfer(tr.msg);
+    if (via === 'http') checkAbort();
     publish(ack);
     info.onProgress?.('transfer', {});
-    const done = await q.waitMatch(
-      (j) => (Number(j.v) === 4 && j.t === 'pair_done' && (!j.route || String(j.route).toLowerCase() === info.routeHex)) ? j : null,
-      12000);
-    session.onDone(done.msg);
+    // pair_done: verify when received. If it is lost (QoS1/public broker), the
+    // contract (§4.4.4) allows the phone to keep the ck from transfer and connect:
+    // HU commits on pair_ack; a non-committed HU will simply reject the new keys
+    // and the user re-pairs. An INVALID done MAC is still a hard error.
+    let doneOk = false;
+    try {
+      const dn = await q.waitMatch(
+        (j) => (Number(j.v) === 4 && j.t === 'pair_done' && (!j.route || String(j.route).toLowerCase() === info.routeHex)) ? j : null,
+        via === 'http' ? 4000 : 6000);
+      session.onDone(dn.msg);
+      doneOk = true;
+    } catch (e) {
+      if (e && e.code) throw e; // BAD_DONE_MAC / BAD_TRANSFER_REF -> reject
+      // timeout: keep verified transfer result, marker done:false
+    }
     const res = session.result;
-    if (!res) throw new Error('привязка не завершена');
-    info.onProgress?.('done', {});
-    return { ok: true, ...res, huName: res.huName || huName, sas: session.sas, via: 'mqtt' };
+    if (!res) throw new Error('привязка не завершена (нет transfer)');
+    info.onProgress?.('done', { done: doneOk });
+    return { ok: true, ...res, huName: res.huName || huName, sas: session.sas, done: doneOk, via };
   }
 
   async _postJson(base, path, body, timeoutMs = 8000) {
@@ -8584,112 +8739,263 @@ export class V4PairingClient {
       const text = await res.text();
       let json = null;
       try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${json?.error || String(text).slice(0, 80)}`);
-      if (!json || typeof json !== 'object') throw new Error('HTTP: не JSON');
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}: ${json?.error || json?.code || String(text).slice(0, 100)}`);
+        err.status = res.status;
+        err.code = String(json?.error || json?.code || '');
+        throw err;
+      }
+      if (!json || typeof json !== 'object') {
+        const err = new Error('HTTP: не JSON');
+        err.status = res.status;
+        throw err;
+      }
       return json;
     } finally { clearTimeout(timer); }
   }
 
-  /** Best-effort local HTTP pairing (POST /v4/pair/hello|confirm|ack; transfer via poll). */
-  async _httpAttempt(info, clients, ctl) {
-    if (!info.a || info.manual) throw new Error('HTTP-привязка v4: нужен QR (ручной код — через MQTT)');
+  async _getJson(base, path, timeoutMs = 8000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(base + path, {
+        method: 'GET', signal: ctrl.signal, cache: 'no-store', credentials: 'omit',
+      });
+      const text = await res.text();
+      let json = null;
+      try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}: ${json?.error || json?.code || String(text).slice(0, 100)}`);
+        err.status = res.status;
+        err.code = String(json?.error || json?.code || '');
+        throw err;
+      }
+      if (!json || typeof json !== 'object') {
+        const err = new Error('HTTP: не JSON');
+        err.status = res.status;
+        throw err;
+      }
+      return json;
+    } finally { clearTimeout(timer); }
+  }
+
+  /** Poll a pairing message (pair_transfer / pair_done) from updated HU. /
+   *  Fails fast with HTTP_PAIR_POLL_UNSUPPORTED if HU has no /v4/pair/poll
+   *  (older 1.67.72), so pairing never hangs for 2 minutes. */
+  async _pollPair(base, info, q, ctl, timeoutMs, wantType) {
+    const until = Date.now() + Math.max(500, timeoutMs);
+    let lastErr = null;
+    for (;;) {
+      if (ctl.aborted) throw new Error('aborted');
+      if (Date.now() >= until) {
+        throw v4Error('PAIR_POLL_TIMEOUT', 'HTTP-привязка: ГУ не прислал ' + wantType + (lastErr ? ' (' + lastErr + ')' : ''));
+      }
+      let poll = null;
+      try {
+        poll = await this._postJson(base, '/v4/pair/poll', {
+          v: 4, t: 'pair_poll', route: info.routeHex, ts_ms: Date.now(),
+        }, 6000);
+      } catch (e) {
+        const st = Number(e?.status || 0);
+        const code = String(e?.code || '').toLowerCase();
+        const msg = String(e?.message || '').toLowerCase();
+        if (st === 404 || st === 405 || st === 403 || code === 'not_found' || code === 'unsupported'
+          || /not_found|not found|unsupported|not supported/.test(msg)) {
+          // Fallback GET ?route=... once; if unsupported too -> fail fast.
+          try {
+            poll = await this._getJson(base, '/v4/pair/poll?route=' + encodeURIComponent(info.routeHex) + '&ts=' + Date.now(), 6000);
+          } catch (e2) {
+            throw v4Error('HTTP_PAIR_POLL_UNSUPPORTED',
+              'HTTP-привязка: ГУ не поддерживает /v4/pair/poll (' + (e?.message || e2?.message || '404') + '). Используйте QR+MQTT');
+          }
+        } else {
+          lastErr = e?.message || String(e);
+          await sleep(800);
+          continue;
+        }
+      }
+      if (poll) {
+        const msgs = [];
+        if (poll.transfer) msgs.push(poll.transfer);
+        if (poll.done) msgs.push(poll.done);
+        if (poll.challenge) msgs.push(poll.challenge);
+        if (Array.isArray(poll.messages)) msgs.push(...poll.messages);
+        if (Number(poll.v) === 4 && typeof poll.t === 'string') msgs.push(poll);
+        for (const m of msgs) q.push(JSON.stringify(m));
+        const hit = msgs.some(m => Number(m.v) === 4 && m.t === wantType);
+        if (hit) return;
+        if (poll.ok === false && !poll.pending) {
+          throw v4Error('PAIR_REJECTED', 'ГУ отклонил привязку: ' + String(poll.error || poll.message || 'error'));
+        }
+      }
+      await sleep(800);
+    }
+  }
+
+  /** Local HTTP pairing (POST /v4/pair/hello|confirm|ack, poll /v4/pair/poll). */
+  async _httpAttempt(info, ctl) {
+    if (!info.a || info.manual) throw v4Error('HTTP_PAIR_NEEDS_QR', 'HTTP-привязка v4: нужен QR (ручной код — через MQTT)');
     const base = normBase(this.host, this.port);
-    if (ctl.aborted) throw new Error('aborted');
     const q = this._makeQueue();
-    let client = null;
     const post = async (path, msg) => {
       const j = await this._postJson(base, path, msg, 8000);
       q.push(JSON.stringify(j));
-      // Some HU builds return the next pairing message directly in the response.
       return j;
     };
     const session = await phonePairStart(
       { route: info.route, code: info.code, a: info.a, expMs: info.expMs },
       { name: info.phoneName, nowMs: Date.now() });
-    await post('/v4/pair/hello', session.hello);
+    if (ctl.aborted) throw new Error('aborted');
+    try {
+      await post('/v4/pair/hello', session.hello);
+    } catch (e) {
+      const st = Number(e?.status || 0);
+      if (st === 404 || st === 405) throw v4Error('HTTP_PAIR_UNSUPPORTED', 'HTTP-привязка: ГУ не поддерживает /v4/pair/hello (' + (e?.message || st) + ')');
+      throw e;
+    }
     info.onProgress?.('hello', {});
     const ch = await q.waitMatch(
-      (j) => (Number(j.v) === 4 && j.t === 'pair_challenge') ? j : null, 12000);
+      (j) => (Number(j.v) === 4 && j.t === 'pair_challenge') ? j : null, 15000);
     const chInfo = await session.onChallenge(ch.msg);
+    if (ctl.aborted) throw new Error('aborted');
     info.onProgress?.('challenge', { sas: chInfo.sas, phoneName: chInfo.phoneName });
     const confirm = session.confirm();
-    await post('/v4/pair/confirm', confirm);
+    try {
+      await post('/v4/pair/confirm', confirm);
+    } catch (e) {
+      const st = Number(e?.status || 0);
+      if (st === 404 || st === 405) throw v4Error('HTTP_PAIR_UNSUPPORTED', 'HTTP-привязка: ГУ не поддерживает /v4/pair/confirm (' + (e?.message || st) + ')');
+      throw e;
+    }
     info.onProgress?.('confirmed', { sas: chInfo.sas });
-    // Transfer arrives only after the owner pressed Connect on the HU: poll.
     const until = Math.min(Date.now() + 150000, (info.expMs || Date.now() + 120000) + 10000);
     let trMsg = null;
-    for (;;) {
-      if (ctl.aborted) throw new Error('aborted');
-      if (Date.now() > until) throw new Error('окно привязки истекло');
+    const takeTransfer = async (timeoutMs) => {
       try {
-        const poll = await this._postJson(base, '/v4/pair/poll', {
-          v: 4, t: 'pair_poll', route: info.routeHex, ct_sha256: '',
-        }, 8000);
-        if (poll && Number(poll.v) === 4 && poll.t === 'pair_transfer') { trMsg = poll; break; }
-      } catch { /* HU may not implement poll yet */ }
-      await sleep(1200);
+        const t = await q.waitMatch(
+          (j) => (Number(j.v) === 4 && j.t === 'pair_transfer' && (!j.route || String(j.route).toLowerCase() === info.routeHex)) ? j : null,
+          timeoutMs);
+        return t.msg;
+      } catch { return null; }
+    };
+    trMsg = await takeTransfer(1200);
+    while (!trMsg) {
+      if (ctl.aborted) throw new Error('aborted');
+      const remain = until - Date.now();
+      if (remain <= 0) throw v4Error('OFFER_EXPIRED', 'Окно привязки истекло');
+      await this._pollPair(base, info, q, ctl, Math.min(7000, remain), 'pair_transfer');
+      trMsg = await takeTransfer(400);
     }
     const ack = await session.onTransfer(trMsg);
-    await post('/v4/pair/ack', ack);
+    if (ctl.aborted) throw new Error('aborted');
+    try {
+      await post('/v4/pair/ack', ack);
+    } catch (e) {
+      const st = Number(e?.status || 0);
+      if (st === 404 || st === 405) throw v4Error('HTTP_PAIR_UNSUPPORTED', 'HTTP-привязка: ГУ не поддерживает /v4/pair/ack (' + (e?.message || st) + ')');
+      throw e;
+    }
     info.onProgress?.('transfer', {});
-    const done = await q.waitMatch(
-      (j) => (Number(j.v) === 4 && j.t === 'pair_done') ? j : null, 8000).catch(() => null);
-    if (done) session.onDone(done.msg);
+    // Optional pair_done: direct in ack response or via short poll. Missing done
+    // is tolerated (ck already verified in transfer; see contract §4.4.4).
+    let doneOk = false;
+    const takeDone = async (timeoutMs) => {
+      try {
+        const d = await q.waitMatch(
+          (j) => (Number(j.v) === 4 && j.t === 'pair_done' && (!j.route || String(j.route).toLowerCase() === info.routeHex)) ? j : null,
+          timeoutMs);
+        return d.msg;
+      } catch { return null; }
+    };
+    let doneMsg = await takeDone(600);
+    if (!doneMsg) {
+      try {
+        await this._pollPair(base, info, q, ctl, 3500, 'pair_done');
+        doneMsg = await takeDone(400);
+      } catch (e) {
+        if (e && e.code === 'HTTP_PAIR_POLL_UNSUPPORTED') doneMsg = null;
+        else if (e && e.code && e.code !== 'PAIR_POLL_TIMEOUT') throw e;
+      }
+    }
+    if (doneMsg) { session.onDone(doneMsg); doneOk = true; }
     const res = session.result;
-    if (!res) throw new Error('привязка не завершена');
-    info.onProgress?.('done', {});
-    return { ok: true, ...res, sas: session.sas, via: 'http' };
+    if (!res) throw new Error('привязка не завершена (нет transfer)');
+    info.onProgress?.('done', { done: doneOk });
+    return { ok: true, ...res, sas: session.sas, done: doneOk, via: 'http' };
   }
 
   /**
-   * Run the v4 pairing. params:
-   *   ticket: { routeHex, route?, code?/codeText?, aBytes/a?, expMs, manual? }
-   *   phoneName, onProgress(stage, data)
+   * Run the v4 pairing. No HTTP/MQTT race: MQTT brokers are tried first (in
+   * parallel across brokers, one client per broker); HTTP (QR only) is a
+   * sequential fallback started only if MQTT is unavailable/failed. The first
+   * complete handshake aborts/closes all other attempts.
+   * params: ticket { routeHex, route?, codeText/code?, aBytes/a?, expMs, manual? },
+   *         phoneName, onProgress(stage, data), preferHttp?
    */
   async pair(params = {}) {
-    let t = params.ticket || {};
+    const t = params.ticket || {};
     let route, code;
     if (t.route instanceof Uint8Array && t.code instanceof Uint8Array) {
       route = t.route; code = t.code;
     } else {
-      const parsed = parsePairCode(t.codeText || t.code || '');
+      const parsed = parsePairCode(t.codeText || (typeof t.code === 'string' ? t.code : ''));
       route = parsed.route; code = parsed.code;
     }
+    if (route.length !== 4 || code.length !== 12) throw v4Error('BAD_TICKET', 'Некорректный код/route привязки');
     const routeHex = bytesToHex(route);
     let a = t.aBytes instanceof Uint8Array ? t.aBytes : null;
-    if (!a && t.a) a = b64uDec(t.a);
+    if (!a && typeof t.a === 'string' && t.a) a = b64uDec(t.a);
     const info = {
       route, code, routeHex, a,
       expMs: Number(t.expMs || t.exp_ms || 0),
       manual: t.manual === true || !a,
       phoneName: String(params.phoneName || 'ChanONE phone').slice(0, 64),
       huName: String(t.huName || t.name || '').slice(0, 64),
+      announceTimeoutMs: Number(params.announceTimeoutMs) || 12000,
       onProgress: typeof params.onProgress === 'function' ? params.onProgress : null,
     };
     if (!info.manual && info.expMs && Date.now() > info.expMs) {
       throw v4Error('OFFER_EXPIRED', 'Окно привязки истекло — обновите QR/код на ГУ');
     }
-    const ctl = { aborted: false };
-    const clients = new Set();
-    const attempts = [];
-    if (this.host) attempts.push(this._httpAttempt(info, clients, ctl));
+    const errors = [];
+    const seenBrokers = new Set();
+    const mqttBrokers = [];
     for (const b of (this.brokers || [])) {
       if (!b || (typeof isBrokerBlocked === 'function' && isBrokerBlocked(b))) continue;
-      attempts.push(this._mqttAttempt(b, info, clients, ctl));
+      const key = String(b.host || '').toLowerCase() + ':' + String(b.ws_port || b.tls_port || '');
+      if (seenBrokers.has(key)) continue;
+      seenBrokers.add(key);
+      mqttBrokers.push(b);
     }
-    if (!attempts.length) throw new Error('Нет доступных брокеров для привязки v4');
-    try {
-      const res = await Promise.any(attempts);
-      ctl.aborted = true;
-      return res;
-    } catch (e) {
-      ctl.aborted = true;
-      const errs = (e && Array.isArray(e.errors)) ? e.errors.map(x => x?.message || String(x)) : [e?.message || String(e)];
-      const uniq = [...new Set(errs)].slice(0, 3);
-      throw new Error('Привязка v4 не завершена: ' + (uniq.join('; ') || 'нет ответа ГУ'));
-    } finally {
-      ctl.aborted = true;
-      for (const c of clients) { try { c.close(); } catch {} }
+    // Phase 1: MQTT only (parallel across brokers, never HTTP at the same time).
+    if (mqttBrokers.length) {
+      const ctl = { aborted: false };
+      const clients = new Set();
+      const attempts = mqttBrokers.map(b => this._mqttAttempt(b, info, clients, ctl));
+      try {
+        const res = await Promise.any(attempts);
+        ctl.aborted = true;
+        for (const c of clients) { try { c.close(); } catch {} }
+        return res;
+      } catch (e) {
+        ctl.aborted = true;
+        for (const c of clients) { try { c.close(); } catch {} }
+        const errs = (e && Array.isArray(e.errors)) ? e.errors.map(x => x?.message || String(x)) : [e?.message || String(e)];
+        errors.push(...errs);
+      }
     }
+    // Phase 2: HTTP fallback (QR only, host known) — strictly after MQTT phase ended.
+    if (this.host && info.a && !info.manual) {
+      const ctl2 = { aborted: false };
+      try {
+        return await this._httpAttempt(info, ctl2);
+      } catch (e2) {
+        ctl2.aborted = true;
+        errors.push(e2?.message || String(e2));
+      }
+    }
+    const uniq = [...new Set(errors.filter(Boolean))].slice(0, 4);
+    if (!uniq.length) uniq.push('нет доступных брокеров/ГУ для привязки v4');
+    throw new Error('Привязка v4 не завершена: ' + uniq.join('; '));
   }
 }

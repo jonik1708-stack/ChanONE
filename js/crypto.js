@@ -717,10 +717,11 @@ export function validatePairAnnounce(msg, routeHex, nowMs = Date.now()) {
     throw v4Error('BAD_ANNOUNCE', 'Некорректный pair_announce');
   }
   if (String(msg.route || '').toLowerCase() !== String(routeHex).toLowerCase()) throw v4Error('BAD_ROUTE', 'Чужой route');
-  const expMs = Number(msg.exp_ms);
+  const expMs = Number(msg.exp_ms != null ? msg.exp_ms : msg.expMs);
   if (!Number.isFinite(expMs) || nowMs > expMs) throw v4Error('OFFER_EXPIRED', 'Окно привязки истекло');
   let a;
-  try { a = b64uDec(msg.A); } catch { throw v4Error('BAD_ANNOUNCE', 'Некорректный A'); }
+  try { a = b64uDec(msg.A != null ? msg.A : msg.a); } catch { throw v4Error('BAD_ANNOUNCE', 'Некорректный A'); }
+  if (!(a instanceof Uint8Array) || a.length !== 65) throw v4Error('BAD_POINT', 'Точка P-256 должна быть 65 байт');
   validateUncompressedP256(a);
   return { routeHex: String(routeHex).toLowerCase(), expMs, a, huName: String(msg.hu_name || msg.name || 'Changan CS75 Plus').slice(0, 64) };
 }

@@ -6368,7 +6368,7 @@ function screenPair() {
     </div>
     <div class="card" style="margin-top:12px">
       <div class="card-title">Ввести код вручную</div>
-      <div class="card-sub">Код CH4-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X с экрана ГУ (без VIN и пароля)</div>
+      <div class="card-sub">Код CH4-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X с экрана ГУ (без VIN и пароля). Ручной код работает с обновлённым ГУ (pair_announce); если ГУ старее — сканируйте QR.</div>
       <div class="grid" style="gap:10px;margin-top:12px">
         <div class="field"><label>Код привязки</label><input class="input" id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="CH4-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X"></div>
         <div class="field"><label>Имя телефона (увидите на ГУ)</label><input class="input" id="pair-name" value="ChanONE" placeholder="Например, Pixel 9"></div>
