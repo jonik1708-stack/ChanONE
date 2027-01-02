@@ -6,7 +6,7 @@
  */
 'use strict';
 
-var CACHE_VERSION = 'chanone-static-5.78-210';
+var CACHE_VERSION = 'chanone-static-5.79-211';
 var PRECACHE = [
   './',
   './index.html',
@@ -45,7 +45,15 @@ var PRECACHE = [
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE_VERSION).then(function (cache) {
-      return cache.addAll(PRECACHE);
+      // 5.79: precache each entry with cache:'reload' (bypass HTTP cache so an iOS
+      // PWA never precaches a stale copy) and tolerate a single failure (e.g. the
+      // big GLB on a slow link) — the new SW must still install and clear old caches.
+      return Promise.all(PRECACHE.map(function (url) {
+        return fetch(new Request(url, { cache: 'reload' })).then(function (resp) {
+          if (resp && resp.ok) return cache.put(url, resp);
+          return null;
+        }).catch(function () { return null; });
+      }));
     }).then(function () {
       return self.skipWaiting();
     })
@@ -77,7 +85,7 @@ self.addEventListener('fetch', function (event) {
 
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req).then(function (resp) {
+      fetch(req, { cache: 'no-cache' }).then(function (resp) {
         if (resp && resp.ok) {
           var copy = resp.clone();
           caches.open(CACHE_VERSION).then(function (cache) { cache.put('./index.html', copy); }).catch(function () {});
@@ -96,7 +104,7 @@ self.addEventListener('fetch', function (event) {
   // up even before the manual CACHE_VERSION bump; cache is the offline fallback.
   if (/\.(?:js|css)$/i.test(url.pathname)) {
     event.respondWith(
-      fetch(req).then(function (resp) {
+      fetch(req, { cache: 'no-cache' }).then(function (resp) {
         if (resp && resp.ok && resp.type === 'basic') {
           var copy = resp.clone();
           caches.open(CACHE_VERSION).then(function (cache) { cache.put(req, copy); }).catch(function () {});

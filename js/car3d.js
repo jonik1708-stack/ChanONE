@@ -1876,14 +1876,12 @@ function createHeroViewer() {
   function onPageHide() { try { heroSaveViewNow(); } catch { /* ignore */ } }
 
   // --- 5.57: 2D-орбита в hero (азимут 360° + полярный угол с инерцией) ---
-  // 5.77: машинка в hero вращается пальцем по ДВУМ осям (theta + phi/pitch).
-  // CSS-правило `.home-hero .hero-3d-canvas { touch-action: none; }` (ниже основного
-  // блока .hero-3d-canvas) отдаёт вертикальный drag по машинке ей, а не странице;
-  // Главная по-прежнему скроллится свайпом ВНЕ карточки hero (html/body pan-y:
-  // топбар, зазоры, зона быстрых действий/карточки; оверлеи .hero-top/.hero-stats
-  // имеют pointer-events: none и свайп не перехватывают). В 5.74 здесь вертикальный
-  // жест уходил в скролл (totalY > totalX * 1.15) — в 5.77 этот отказ снят: вращаем pitch.
-  // Мышь вращает по двум осям сразу, палец захватывает указатель после порога 4 px.
+  // 5.79 (фикс iPhone PWA): вертикальный свайп по машинке на Главной — это скролл
+  // страницы (CSS .hero-3d-canvas touch-action: pan-y), поэтому touch-жест с
+  // вертикальным преобладанием (totalY > totalX * 1.15) не захватывает указатель
+  // и не вращает авто. Горизонтальный свайп вращает yaw (theta) как раньше;
+  // вертикальный pitch на телефоне — в полноэкранном 3D-авто (.car3d-canvas,
+  // touch-action: none), на ПК мышь по-прежнему вращает обе оси.
   // Щипок и колесо в hero отключены; второй палец отменяет вращение.
   function bindHeroPointer() {
     canvas.addEventListener('pointerdown', e => {
@@ -1910,8 +1908,8 @@ function createHeroViewer() {
       };
       velTheta = 0;
       velPhi = 0;
-      // 5.77: mouse captures immediately; touch captures after the 4 px threshold
-      // in ANY direction (vertical drag = pitch, horizontal = yaw).
+      // 5.79: mouse rotates both axes and captures immediately; touch waits for the
+      // axis lock (vertical swipe = page scroll, only horizontal drag captures).
       if (isMouse) {
         try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
         try { canvas.classList.add('is-dragging'); } catch { /* ignore */ }
@@ -1926,8 +1924,17 @@ function createHeroViewer() {
       if (!drag.started) {
         if (Math.abs(e.clientX - drag.startX) + Math.abs(e.clientY - drag.startY) < 4) return;
         if (!drag.mouse) {
-          // 5.77: touch drag on the car rotates on both axes (no axis refusal;
-          // 5.74 compared totalY > totalX * 1.15 to let the page scroll instead).
+          const totalX = Math.abs(e.clientX - drag.startX);
+          const totalY = Math.abs(e.clientY - drag.startY);
+          // 5.79: vertical gesture on touch = page scroll (do not capture / rotate).
+          // 5.74-style axis lock for iOS Safari/PWA: hero canvas is touch-action: pan-y.
+          if (totalY > totalX * 1.15) {
+            activePointers.delete(e.pointerId);
+            drag = null;
+            try { canvas.classList.remove('is-dragging'); } catch { /* ignore */ }
+            return;
+          }
+          if (totalX < 4) return;
           drag.captured = true;
           try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
           try { canvas.classList.add('is-dragging'); } catch { /* ignore */ }

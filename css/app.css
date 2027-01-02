@@ -674,6 +674,10 @@ h1, h2, h3, p { margin: 0; }
 
 /* ================= compact home / no horizontal scroll ================= */
 html, body { max-width: 100%; overflow-x: hidden; }
+/* 5.79 (iPhone PWA): overflow-x: clip (hidden выше — fallback для старых браузеров)
+   не создаёт scroll-контейнер и не превращает overflow-y в auto: вертикальный
+   touch-скролл html/body работает и по in-flow контенту (hero, карточки). */
+html, body { overflow-x: clip; }
 .app, .screen, .home-grid, .grid, .card, .hero-car, .quick-grid, .control-card,
 .window-grid, .seat-grid, .state-grid, .tile-row { min-width: 0; }
 button, input, select, textarea { max-width: 100%; }
@@ -1459,11 +1463,12 @@ input[type="range"] { min-width: 0; width: 100%; }
   filter: drop-shadow(0 16px 18px rgba(0, 0, 0, .28));
 }
 .hero-3d-canvas.is-dragging { cursor: grabbing; }
-/* 5.77: свайп по машинке на Главной (в т.ч. вертикальный) вращает 3D-авто по двум
-   осям (yaw + pitch); страница скроллится свайпом вне карточки hero (html/body
-   pan-y: топбар, зазоры, быстрые действия; .hero-top/.hero-stats — pointer-events:
-   none). Перекрывает pan-y только для canvas внутри .home-hero. */
-.home-hero .hero-3d-canvas { touch-action: none; }
+/* 5.79 (фикс iPhone PWA): вертикальный свайп по hero/машинке снова скроллит
+   Главную — canvas в .home-hero остаётся touch-action: pan-y (как в 5.74/5.76),
+   без перекрытия на none; горизонтальный свайп вращает yaw, pitch — в 3D-авто
+   (touch) и мышью на ПК. touch-action: none остаётся только у полноэкранного
+   .car3d-canvas. */
+.home-hero .hero-3d-canvas { touch-action: pan-y; }
 :root:not([data-theme="dark"]) .hero-3d-canvas {
   filter: drop-shadow(0 16px 18px rgba(27, 53, 96, .22));
 }
@@ -1597,6 +1602,7 @@ input[type="range"] { min-width: 0; width: 100%; }
     height: auto;
     min-height: 100%;
     overflow-x: hidden;
+    overflow-x: clip;
     overflow-y: visible;
     overscroll-behavior: none;
   }

@@ -394,13 +394,13 @@ let qrApplyGen = 0;
 // manager, status pill or toast after its awaits.
 let connectGen = 0;
 let qrTimer = null;
-// 5.78: QR scanner quality state (video track/capabilities/torch/focus + reusable canvas).
+// 5.79: QR scanner quality state (video track/capabilities/torch/focus + reusable canvas).
 let qrTrack = null;
 let qrCaps = {};
 let qrTorchOn = false;
 let qrFocusTimer = null;
 let qrCanvas = null;
-// 5.78 red-team R1/R2: camera lifecycle (stop on background/blur, restart on return)
+// 5.79 red-team R1/R2: camera lifecycle (stop on background/blur, restart on return)
 // and native-detector health (never run jsQR on every empty frame when BarcodeDetector works).
 let qrOpen = false;
 let qrResumePending = false;
@@ -11036,7 +11036,7 @@ const MANUAL = [
   ["Руководство", "Руководство: эта памятка; разделы открываются как аккордеон, можно держать несколько открытыми."],
   ["Демо-режим", "Демо-режим: имитация автомобиля без связи; сетевые настройки, брокеры, защита и сброс подключения заблокированы. Выход — в «Ещё», демо-PIN 123456."],
   ["Расписание", "Расписание климата: пока не исполняется, экран недоступен; значения по умолчанию ни на что не влияют."],
-  ["О приложении", "О приложении: ChanONE, версия 5.78; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
+  ["О приложении", "О приложении: ChanONE, версия 5.79; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
   ["Режим связи с ГУ", "Режим связи с ГУ: «Авто» — ГУ бодра 24 ч от последнего подтверждённого автозапуска; если его не было — 24 ч от использования приложения, затем штатный сон. «Всегда на связи» — ГУ не спит. «Энергосбережение» — всегда штатный сон. Источник — только state ГУ; локально режим не сохраняется, команда hold_mode_set уходит на ГУ и ждёт подтверждения. В карточке коротко: «Авто · до 08:30», «Всегда на связи», «Энергосбережение»; «Нет данных ГУ» — нет свежего state или связи (устаревший/офлайн state показывается нейтрально); «ГУ не поддерживает режим» — старая прошивка ГУ. В демо и без поддержки ГУ кнопки недоступны."],
   ["Калибровка АКБ 12 В", "Калибровка АКБ 12 В: «T-Box (сырое)» — напряжение на входе KL30; «+ Клеммы (реальное)» — поправка по мультиметру (клеммы, 6–20 В, шаг 0,1 В, ±3 В), хранится только на телефоне и не меняет данные ГУ. Поправка применяется к показаниям на телефоне. Порог пробуждения T-Box (по умолчанию 11,9 В) сравнивается с напряжением на главном экране: ниже порога запрос к T-Box не отправляется; порог хранится на телефоне и передаётся в ГУ/облако без пересборки."],
   ["Безопасность команд", "Защита команд: E2E (AES-256-GCM) шифрует команды и состояние общим ключом канала — брокер видит только шифротекст; нужны WebCrypto (HTTPS/localhost) и ключ канала. Rolling-коды — одноразовые коды, каждая команда расходует один код, защита от повтора (replay); остаток виден в строке. Двухфазное подтверждение — команда выполняется после второго подтверждения, экспериментально и только если ГУ поддерживает. «Сбросить безопасность» снимает карантин брокеров и предупреждение о подлоге на телефоне и ГУ; «Сбросить rolling-коды» выключает коды, разблокирует устройство и сбрасывает локальные коды. Сброс — только если тревога ложная."],
@@ -11517,11 +11517,11 @@ async function unbindCar(opts = {}) {
 /* ================= about ================= */
 function screenAbout() {
   return `<div class="section-head"><h2>О приложении</h2><button class="btn sm ghost" data-action="nav:more">Назад</button></div>
-    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.78</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
+    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.79</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
 }
 
 /* ================= QR scanner ================= */
-/* 5.78: качественный QR-сканер.
+/* 5.79: качественный QR-сканер.
    - getUserMedia: задняя камера, ideal 1920x1080 (fallback 1280x720 → без размеров → любая),
      aspectRatio 16:9, frameRate ideal/max 30, audio: false;
    - applyConstraints: continuous focus/exposure/white balance, zoom=1 (если диапазон есть),
@@ -11689,7 +11689,7 @@ async function qrDecodeOnce(video, gen) {
         if (codes && codes.length && codes[0] && codes[0].rawValue) return String(codes[0].rawValue);
       } catch { detectorFailed = true; }
     }
-    // 5.78 R2: рабочий BarcodeDetector с пустым кадром — НЕ запускаем тяжёлый jsQR
+    // 5.79 R2: рабочий BarcodeDetector с пустым кадром — НЕ запускаем тяжёлый jsQR
     // на каждом пустом кадре (ROI 842² + полный 1024×576 каждые 180 мс = двойная
     // нагрузка CPU/АКБ). jsQR — только если детектор недоступен или реально упал.
     if (detectorFailed) qrDetectorBroken = true;
@@ -11839,7 +11839,7 @@ async function qrStartCamera(gen) {
   }
 }
 
-// 5.78 R1: full camera stop when the app goes to background / window loses focus.
+// 5.79 R1: full camera stop when the app goes to background / window loses focus.
 // Torch is switched off explicitly, tracks are stopped, video is paused and detached
 // (srcObject=null), detector/loop invalidated; the QR modal stays open.
 function qrSuspendCamera() {
@@ -11854,7 +11854,7 @@ function qrSuspendCamera() {
   qrSetHint(QR_HINT_SUSPENDED);
 }
 
-// 5.78 R1: fresh getUserMedia stream and playback after returning to foreground
+// 5.79 R1: fresh getUserMedia stream and playback after returning to foreground
 // (fixes iOS/WebView frozen video frame and missed interrupts).
 async function qrResumeCamera() {
   if (!qrOpen || !qrResumePending) return;
@@ -11988,7 +11988,7 @@ function closeQrScanner() {
   try { if (typeof deactivateModalLayer === 'function') deactivateModalLayer(); } catch {}
 }
 
-// 5.78 R1: lifecycle listeners (visibilitychange/pagehide/blur -> full stop;
+// 5.79 R1: lifecycle listeners (visibilitychange/pagehide/blur -> full stop;
 // visible/pageshow/focus -> fresh stream if the QR scanner is still open).
 function qrOnVisibilityChange() {
   if (typeof document !== 'undefined' && document.hidden) { qrSuspendCamera(); return; }
@@ -13089,7 +13089,9 @@ document.addEventListener('touchcancel', () => { tabSwipe = null; }, { passive: 
 /* The APK WebView does not native-scroll inside its layout, so vertical drag
    and inertia are driven here. Browsers keep their own scrolling. */
 if (window.AndroidNotify || window.AndroidHttp) {
-  const ignoreScrollStart = '.swipe-track, .hero-3d-canvas, [contenteditable="true"]';
+  // 5.79: hero canvas больше не исключение — вертикальный свайп по hero скроллит
+  // Главную и в APK (как на iPhone PWA); горизонтальный свайп вращает yaw (JS).
+  const ignoreScrollStart = '.swipe-track, [contenteditable="true"]';
   let touch = null;
   let suppressClickUntil = 0;
   document.addEventListener('touchstart', e => {
