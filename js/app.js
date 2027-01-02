@@ -394,6 +394,19 @@ let qrApplyGen = 0;
 // manager, status pill or toast after its awaits.
 let connectGen = 0;
 let qrTimer = null;
+// 5.77: QR scanner quality state (video track/capabilities/torch/focus + reusable canvas).
+let qrTrack = null;
+let qrCaps = {};
+let qrTorchOn = false;
+let qrFocusTimer = null;
+let qrCanvas = null;
+// 5.77 red-team R1/R2: camera lifecycle (stop on background/blur, restart on return)
+// and native-detector health (never run jsQR on every empty frame when BarcodeDetector works).
+let qrOpen = false;
+let qrResumePending = false;
+let qrDetectorBroken = false;
+let qrEmptyStreak = 0;
+let qrTorchBusy = false;
 // Camera modal controller and the last validated photo (memory only, never
 // persisted). camProgressSink receives chunk progress from the transport.
 let camCtl = null;
@@ -11023,7 +11036,7 @@ const MANUAL = [
   ["Руководство", "Руководство: эта памятка; разделы открываются как аккордеон, можно держать несколько открытыми."],
   ["Демо-режим", "Демо-режим: имитация автомобиля без связи; сетевые настройки, брокеры, защита и сброс подключения заблокированы. Выход — в «Ещё», демо-PIN 123456."],
   ["Расписание", "Расписание климата: пока не исполняется, экран недоступен; значения по умолчанию ни на что не влияют."],
-  ["О приложении", "О приложении: ChanONE, версия 5.76; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
+  ["О приложении", "О приложении: ChanONE, версия 5.77; работает с Changan CS75 Plus 4gen через ГУ напрямую. Код передачи управления пока локальный и доступа к авто не даёт."],
   ["Режим связи с ГУ", "Режим связи с ГУ: «Авто» — ГУ бодра 24 ч от последнего подтверждённого автозапуска; если его не было — 24 ч от использования приложения, затем штатный сон. «Всегда на связи» — ГУ не спит. «Энергосбережение» — всегда штатный сон. Источник — только state ГУ; локально режим не сохраняется, команда hold_mode_set уходит на ГУ и ждёт подтверждения. В карточке коротко: «Авто · до 08:30», «Всегда на связи», «Энергосбережение»; «Нет данных ГУ» — нет свежего state или связи (устаревший/офлайн state показывается нейтрально); «ГУ не поддерживает режим» — старая прошивка ГУ. В демо и без поддержки ГУ кнопки недоступны."],
   ["Калибровка АКБ 12 В", "Калибровка АКБ 12 В: «T-Box (сырое)» — напряжение на входе KL30; «+ Клеммы (реальное)» — поправка по мультиметру (клеммы, 6–20 В, шаг 0,1 В, ±3 В), хранится только на телефоне и не меняет данные ГУ. Поправка применяется к показаниям на телефоне. Порог пробуждения T-Box (по умолчанию 11,9 В) сравнивается с напряжением на главном экране: ниже порога запрос к T-Box не отправляется; порог хранится на телефоне и передаётся в ГУ/облако без пересборки."],
   ["Безопасность команд", "Защита команд: E2E (AES-256-GCM) шифрует команды и состояние общим ключом канала — брокер видит только шифротекст; нужны WebCrypto (HTTPS/localhost) и ключ канала. Rolling-коды — одноразовые коды, каждая команда расходует один код, защита от повтора (replay); остаток виден в строке. Двухфазное подтверждение — команда выполняется после второго подтверждения, экспериментально и только если ГУ поддерживает. «Сбросить безопасность» снимает карантин брокеров и предупреждение о подлоге на телефоне и ГУ; «Сбросить rolling-коды» выключает коды, разблокирует устройство и сбрасывает локальные коды. Сброс — только если тревога ложная."],
@@ -11504,10 +11517,205 @@ async function unbindCar(opts = {}) {
 /* ================= about ================= */
 function screenAbout() {
   return `<div class="section-head"><h2>О приложении</h2><button class="btn sm ghost" data-action="nav:more">Назад</button></div>
-    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.76</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
+    <div class="card center" style="padding:28px"><img src="assets/icon-512.png" alt="" width="80" height="80" style="border-radius:24px;margin:0 auto 12px"><div class="bold" style="font-size:20px">ChanONE</div><div class="small muted">Веб-панель контроля · v5.77</div><div class="auth-note" style="margin-top:14px;text-align:left">Changan CS75 Plus 4gen · напрямую через ГУ.</div></div>`;
 }
 
 /* ================= QR scanner ================= */
+/* 5.77: качественный QR-сканер.
+   - getUserMedia: задняя камера, ideal 1920x1080 (fallback 1280x720 → без размеров → любая),
+     aspectRatio 16:9, frameRate ideal/max 30, audio: false;
+   - applyConstraints: continuous focus/exposure/white balance, zoom=1 (если диапазон есть),
+     torch (фонарик) — только если capability поддерживается;
+   - кадр: центральный ROI-кроп (как рамка .qr-frame) в разрешении потока + полный кадр
+     как запасная попытка; BarcodeDetector — native, при неудаче/ошибке — jsQR
+     (inversionAttempts attemptBoth = попытка в обеих полярностях, как tryHarder);
+   - throttle ~180 мс, без наложения detect (qrBusy), в фоне пауза 700 мс;
+   - тап по видео — повторный фокус (single-shot → continuous, если API позволяет);
+   - плавная остановка: пауза видео, srcObject=null, stop() всех треков, сброс фонарика. */
+const QR_CAMERA_PROFILES = [
+  { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 }, frameRate: { ideal: 30, max: 30 } },
+  { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, aspectRatio: { ideal: 16 / 9 }, frameRate: { ideal: 30, max: 30 } },
+  { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+  { facingMode: { ideal: 'environment' } },
+  true,
+];
+const QR_ROI_FRACTION = 0.78;      // центральный квадрат от min(videoW, videoH)
+const QR_DETECT_MAX = 1920;        // BarcodeDetector — без потери разрешения потока
+const QR_JSQR_ROI_MAX = 1080;      // jsQR: ROI в разрешении потока (до 1080)
+const QR_JSQR_FULL_MAX = 1024;     // jsQR: запасной полный кадр (экономия CPU/АКБ)
+const QR_SCAN_GAP_MS = 180;        // пауза между кадрами (не сканируем без остановки)
+const QR_SCAN_GAP_IDLE_MS = 300;   // jsQR-only: реже, если подряд много пустых кадров (R2)
+const QR_JSQR_IDLE_AFTER = 8;      // пустых кадров подряд до перехода на редкий режим
+const QR_JSQR_FULL_EVERY = 3;      // в редком режиме полный кадр — каждый 3-й проход
+const QR_JSQR_OPTS = { inversionAttempts: 'attemptBoth', tryHarder: true };
+const QR_HINT_DEFAULT = 'Держите QR в рамке · поднесите ближе или дальше · при плохом свете включите фонарик';
+const QR_HINT_SUSPENDED = 'Камера остановлена (приложение в фоне). Вернитесь — сканирование продолжится.';
+const QR_HINT_RESUMING = 'Камера запускается…';
+
+function qrCapList(v) {
+  if (Array.isArray(v)) return v;
+  if (v && typeof v === 'object') return Object.keys(v);
+  return [];
+}
+
+function qrTorchSupported(caps) {
+  if (!caps) return false;
+  const t = caps.torch;
+  return t === true || (Array.isArray(t) && t.includes(true));
+}
+
+function qrCameraErrorText(e) {
+  const n = (e && e.name) || '';
+  if (n === 'NotAllowedError' || n === 'PermissionDeniedError') return 'Доступ к камере запрещён. Разрешите камеру для ChanONE в настройках телефона.';
+  if (n === 'NotFoundError' || n === 'DevicesNotFoundError') return 'Камера не найдена на этом устройстве.';
+  if (n === 'NotReadableError' || n === 'TrackStartError') return 'Камера занята другим приложением. Закройте его и попробуйте снова.';
+  if (n === 'SecurityError') return 'Камера доступна только по HTTPS или внутри приложения ChanONE.';
+  if (n === 'OverconstrainedError') return 'Камера не поддерживает запрошенный режим. Попробуйте ещё раз.';
+  return 'Не удалось открыть камеру. Проверьте разрешение на камеру и попробуйте снова.';
+}
+
+function qrApplyAdvanced(track, patch) {
+  if (!track || !patch) return Promise.resolve(false);
+  return Promise.resolve()
+    .then(() => track.applyConstraints({ advanced: [patch] }))
+    .then(() => true)
+    .catch(() => Promise.resolve()
+      .then(() => track.applyConstraints(patch))
+      .then(() => true)
+      .catch(() => false));
+}
+
+async function qrApplyBestSettings(track) {
+  let raw = {};
+  if (track && typeof track.getCapabilities === 'function') {
+    try { raw = track.getCapabilities() || {}; } catch { raw = {}; }
+  }
+  const adv = {};
+  const focusModes = qrCapList(raw.focusMode);
+  if (focusModes.includes('continuous')) adv.focusMode = 'continuous';
+  else if (focusModes.includes('single-shot')) adv.focusMode = 'single-shot';
+  const expModes = qrCapList(raw.exposureMode);
+  if (expModes.includes('continuous')) adv.exposureMode = 'continuous';
+  const wbModes = qrCapList(raw.whiteBalanceMode);
+  if (wbModes.includes('continuous')) adv.whiteBalanceMode = 'continuous';
+  if (raw.zoom && Number.isFinite(raw.zoom.min) && Number.isFinite(raw.zoom.max) && raw.zoom.max >= raw.zoom.min) {
+    adv.zoom = Math.max(raw.zoom.min, Math.min(raw.zoom.max, 1));
+  }
+  const applied = {};
+  if (track && Object.keys(adv).length) {
+    const okAll = await qrApplyAdvanced(track, adv);
+    if (okAll) {
+      Object.assign(applied, adv);
+    } else {
+      for (const k of Object.keys(adv)) {
+        if (await qrApplyAdvanced(track, { [k]: adv[k] })) applied[k] = adv[k];
+      }
+    }
+  }
+  return { caps: raw, applied, torch: qrTorchSupported(raw) };
+}
+
+async function qrOpenCameraStream() {
+  const md = (typeof navigator !== 'undefined' && navigator.mediaDevices) || null;
+  if (!md || typeof md.getUserMedia !== 'function') {
+    const err = new Error('getUserMedia unavailable');
+    err.name = 'SecurityError';
+    throw err;
+  }
+  let lastErr = null;
+  for (const profile of QR_CAMERA_PROFILES) {
+    try {
+      return await md.getUserMedia({ video: profile, audio: false });
+    } catch (e) {
+      lastErr = e;
+      const n = (e && e.name) || '';
+      if (n === 'NotAllowedError' || n === 'PermissionDeniedError' || n === 'SecurityError' || n === 'NotFoundError' || n === 'NotReadableError') break;
+    }
+  }
+  throw lastErr || new Error('camera unavailable');
+}
+
+async function qrCreateDetector() {
+  if (typeof BarcodeDetector === 'undefined') return null;
+  const formats = ['qr_code'];
+  try {
+    if (typeof BarcodeDetector.getSupportedFormats === 'function') {
+      const sup = await BarcodeDetector.getSupportedFormats();
+      if (Array.isArray(sup) && sup.includes('micro_qr_code')) formats.push('micro_qr_code');
+    }
+  } catch { /* keep qr_code only */ }
+  try { return new BarcodeDetector({ formats }); }
+  catch {
+    try { return new BarcodeDetector({ formats: ['qr_code'] }); }
+    catch { return null; }
+  }
+}
+
+function qrGrabFrame(video, roi, maxSide) {
+  const vw = (video && video.videoWidth) || 0;
+  const vh = (video && video.videoHeight) || 0;
+  if (!vw || !vh || typeof document === 'undefined') return null;
+  let sx = 0, sy = 0, sw = vw, sh = vh;
+  if (roi) {
+    const side = Math.max(64, Math.floor(Math.min(vw, vh) * QR_ROI_FRACTION));
+    sx = Math.floor((vw - side) / 2);
+    sy = Math.floor((vh - side) / 2);
+    sw = side; sh = side;
+  }
+  const scale = Math.min(1, maxSide / Math.max(sw, sh));
+  const dw = Math.max(1, Math.round(sw * scale));
+  const dh = Math.max(1, Math.round(sh * scale));
+  if (!qrCanvas) qrCanvas = document.createElement('canvas');
+  if (qrCanvas.width !== dw) qrCanvas.width = dw;
+  if (qrCanvas.height !== dh) qrCanvas.height = dh;
+  const ctx = qrCanvas.getContext('2d', { willReadFrequently: true, alpha: false });
+  if (!ctx) return null;
+  try { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; } catch { /* ignore */ }
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, dw, dh);
+  return { canvas: qrCanvas, ctx, w: dw, h: dh, sx, sy, sw, sh };
+}
+
+async function qrDecodeOnce(video, gen) {
+  if (!video || !video.videoWidth || !video.videoHeight) return '';
+  if (qrDetector && !qrDetectorBroken) {
+    let detectorFailed = false;
+    for (const roi of [true, false]) {
+      if (gen !== qrGen || qrStop) return '';
+      const frame = qrGrabFrame(video, roi, QR_DETECT_MAX);
+      if (!frame) continue;
+      try {
+        const codes = await qrDetector.detect(frame.canvas);
+        if (gen !== qrGen || qrStop) return '';
+        if (codes && codes.length && codes[0] && codes[0].rawValue) return String(codes[0].rawValue);
+      } catch { detectorFailed = true; }
+    }
+    // 5.77 R2: рабочий BarcodeDetector с пустым кадром — НЕ запускаем тяжёлый jsQR
+    // на каждом пустом кадре (ROI 842² + полный 1024×576 каждые 180 мс = двойная
+    // нагрузка CPU/АКБ). jsQR — только если детектор недоступен или реально упал.
+    if (detectorFailed) qrDetectorBroken = true;
+    else return '';
+    if (typeof window === 'undefined' || !window.jsQR) return '';
+  }
+  if (typeof window === 'undefined' || !window.jsQR || gen !== qrGen || qrStop) return '';
+  // jsQR-only path: при серии пустых кадров реже полный кадр (экономия CPU/АКБ),
+  // быстрый ROI-проход и мгновенный возврат к полному кадру после распознавания.
+  const idle = qrEmptyStreak >= QR_JSQR_IDLE_AFTER;
+  const attempts = [[true, QR_JSQR_ROI_MAX]];
+  if (!idle || qrEmptyStreak % QR_JSQR_FULL_EVERY === 0) attempts.push([false, QR_JSQR_FULL_MAX]);
+  for (const attempt of attempts) {
+    if (gen !== qrGen || qrStop) return '';
+    const frame = qrGrabFrame(video, attempt[0], attempt[1]);
+    if (!frame) continue;
+    try {
+      const img = frame.ctx.getImageData(0, 0, frame.w, frame.h);
+      const code = window.jsQR(img.data, frame.w, frame.h, QR_JSQR_OPTS);
+      if (gen !== qrGen || qrStop) return '';
+      if (code && code.data) return String(code.data);
+    } catch { /* try next attempt */ }
+  }
+  return '';
+}
+
 async function openQrScanner() {
   if (!('BarcodeDetector' in window) && !window.jsQR) {
     openModal(`<h3>Сканер QR недоступен</h3><p>Браузер не поддерживает QR. Введите данные вручную.</p><div class="modal-actions"><button class="btn primary" data-action="modal:cancel">Понятно</button></div>`);
@@ -11518,9 +11726,9 @@ async function openQrScanner() {
   try { closeQrScanner(); } catch {}
   const gen = ++qrGen;
   $('#modal-root').innerHTML = `<div class="qr-modal" role="dialog" aria-modal="true" aria-label="Сканирование QR-кода">
-    <div class="qr-top"><div class="t">Сканирование QR</div><div class="spacer"></div><button class="icon-btn" data-action="qr:close" aria-label="Закрыть сканер" style="background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.18);color:#fff">${icon('x')}</button></div>
-    <div class="qr-view"><video id="qr-video" autoplay playsinline muted aria-label="Камера для сканирования QR-кода"></video><div class="qr-frame"></div></div>
-    <div class="qr-bottom">Наведите камеру на QR ГУ<div><button class="btn" data-action="qr:close">Отмена</button></div></div>
+    <div class="qr-top"><div class="t">Сканирование QR</div><div class="spacer"></div><button type="button" class="btn sm qr-torch" data-action="qr:torch" hidden aria-pressed="false" style="background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.18);color:#fff">Фонарик</button><button class="icon-btn" data-action="qr:close" aria-label="Закрыть сканер" style="background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.18);color:#fff">${icon('x')}</button></div>
+    <div class="qr-view" data-action="qr:refocus" title="Коснитесь для фокусировки"><video id="qr-video" autoplay playsinline webkit-playsinline muted aria-label="Камера для сканирования QR-кода"></video><div class="qr-frame"></div></div>
+    <div class="qr-bottom"><div data-qr-hint>Держите QR в рамке · поднесите ближе или дальше · при плохом свете включите фонарик</div><div><button class="btn" data-action="qr:close">Отмена</button></div></div>
   </div>`;
   // Focus/inert for real DOMs (same layer as openModal); guarded for harnesses.
   if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
@@ -11539,79 +11747,238 @@ async function openQrScanner() {
   }
   qrStop = false;
   qrBusy = 0;
+  qrTorchOn = false;
+  qrTorchBusy = false;
+  qrCaps = {};
+  qrTrack = null;
+  qrOpen = true;
+  qrResumePending = false;
+  qrDetectorBroken = false;
+  qrEmptyStreak = 0;
+  qrSetHint(QR_HINT_DEFAULT);
+  qrSetTorchButton();
+  qrStartCamera(gen);
+}
+
+function qrSetHint(text) {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
-    if (qrStop) {
-      // Escape/backdrop closed the scanner while the permission prompt was up.
-      try { stream.getTracks().forEach(t => t.stop()); } catch {}
-      return;
+    if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+      const hint = document.querySelector('[data-qr-hint]');
+      if (hint) hint.textContent = text;
     }
-    if (gen !== qrGen) {
-      // A newer scanner was opened meanwhile: this stream is already orphaned.
-      try { stream.getTracks().forEach(t => t.stop()); } catch {}
-      return;
-    }
-    qrStream = stream;
+  } catch { /* ignore */ }
+}
+
+function qrSetTorchButton() {
+  try {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+    const btn = document.querySelector('[data-action="qr:torch"]');
+    if (!btn) return;
+    btn.hidden = !qrTorchSupported(qrCaps);
+    btn.setAttribute('aria-pressed', qrTorchOn ? 'true' : 'false');
+    btn.textContent = qrTorchOn ? 'Выключить свет' : 'Фонарик';
+  } catch { /* ignore */ }
+}
+
+function qrCleanupIfCurrent(stream) {
+  if (!stream) return;
+  if (qrStream === stream) { qrStopStream(); return; }
+  try { stream.getTracks().forEach(t => { try { t.stop(); } catch { /* ignore */ } }); } catch { /* ignore */ }
+}
+
+async function qrStartCamera(gen) {
+  let stream = null;
+  try {
+    stream = await qrOpenCameraStream();
+    // Closed/suspended/reopened while the permission prompt or request was up:
+    // never leak this stream.
+    if (qrStop || !qrOpen || gen !== qrGen) { qrCleanupIfCurrent(stream); return; }
     const video = $('#qr-video');
-    if (!video) { closeQrScanner(); return; }
-    video.srcObject = qrStream;
-    await video.play();
-    if (gen !== qrGen || qrStop) {
-      try { qrStream?.getTracks().forEach(t => t.stop()); } catch {}
-      if (qrStream === stream) qrStream = null;
-      return;
+    if (!video) { qrCleanupIfCurrent(stream); if (gen === qrGen) closeQrScanner(); return; }
+    qrStream = stream;
+    qrTrack = (stream.getVideoTracks && stream.getVideoTracks()[0]) || (stream.getTracks && stream.getTracks()[0]) || null;
+    if (qrTrack) {
+      try {
+        const best = await qrApplyBestSettings(qrTrack);
+        if (gen === qrGen && !qrStop && qrOpen && qrTrack) qrCaps = best.caps || {};
+      } catch { /* capabilities optional */ }
     }
-    qrDetector = ('BarcodeDetector' in window) ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
+    if (qrStop || !qrOpen || gen !== qrGen) { qrCleanupIfCurrent(stream); return; }
+    video.muted = true;
+    try { video.playsInline = true; } catch { /* ignore */ }
+    try { video.setAttribute('playsinline', ''); video.setAttribute('webkit-playsinline', ''); } catch { /* ignore */ }
+    try { video.pause(); } catch { /* ignore */ }
+    try { video.srcObject = qrStream; } catch { /* ignore */ }
+    try { await video.play(); } catch (pe) {
+      if (qrStop || !qrOpen || gen !== qrGen) { qrCleanupIfCurrent(stream); return; }
+      // iOS may reject an early play(): qrLoop retries play() and waits for frames (no frozen frame).
+    }
+    if (qrStop || !qrOpen || gen !== qrGen) { qrCleanupIfCurrent(stream); return; }
+    qrDetectorBroken = false;
+    qrEmptyStreak = 0;
+    qrDetector = await qrCreateDetector();
+    if (qrStop || !qrOpen || gen !== qrGen) { qrCleanupIfCurrent(stream); return; }
+    // OS/WebView revocation of the track (camera taken by another app, interruption):
+    // stop the dead stream and reopen a fresh one instead of showing a frozen frame.
+    try {
+      if (qrTrack && typeof qrTrack.addEventListener === 'function') {
+        qrTrack.addEventListener('ended', () => {
+          if (qrOpen && !qrStop && qrStream === stream && gen === qrGen) { qrSuspendCamera(); qrResumeCamera(); }
+        });
+      }
+    } catch { /* ignore */ }
+    qrSetTorchButton();
+    qrSetHint(QR_HINT_DEFAULT);
     qrLoop(gen);
   } catch (e) {
-    if (gen !== qrGen) return; // a newer scanner already owns the UI/stream
-    toast('Камера недоступна: ' + e.message, 'bad');
-    closeQrScanner();
+    qrCleanupIfCurrent(stream);
+    if (gen !== qrGen || !qrOpen) return; // a newer scanner/suspend owns the state
+    const msg = qrCameraErrorText(e);
+    try { closeQrScanner(); } catch {}
+    openModal(`<h3>Камера недоступна</h3><p>${msg}</p><p class="small muted">Подсказка: поднесите QR ближе или дальше, протрите объектив, включите свет. В приложении можно включить фонарик кнопкой вверху сканера.</p><div class="modal-actions"><button class="btn primary" data-action="modal:cancel">Понятно</button></div>`);
   }
+}
+
+// 5.77 R1: full camera stop when the app goes to background / window loses focus.
+// Torch is switched off explicitly, tracks are stopped, video is paused and detached
+// (srcObject=null), detector/loop invalidated; the QR modal stays open.
+function qrSuspendCamera() {
+  if (!qrOpen || qrResumePending) return;
+  qrResumePending = true;
+  qrStop = true;
+  qrGen++;
+  if (qrTimer != null) { clearTimeout(qrTimer); qrTimer = null; }
+  qrStopStream();
+  qrBusy = 0;
+  qrSetTorchButton();
+  qrSetHint(QR_HINT_SUSPENDED);
+}
+
+// 5.77 R1: fresh getUserMedia stream and playback after returning to foreground
+// (fixes iOS/WebView frozen video frame and missed interrupts).
+async function qrResumeCamera() {
+  if (!qrOpen || !qrResumePending) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function' && !document.querySelector('.qr-modal')) {
+    qrOpen = false; qrResumePending = false; return;
+  }
+  qrResumePending = false;
+  qrStop = false;
+  qrBusy = 0;
+  qrTorchOn = false;
+  qrTorchBusy = false;
+  qrCaps = {};
+  qrDetectorBroken = false;
+  qrEmptyStreak = 0;
+  const gen = ++qrGen;
+  qrSetTorchButton();
+  qrSetHint(QR_HINT_RESUMING);
+  return qrStartCamera(gen);
+}
+
+async function qrRefocus() {
+  const track = qrTrack || (qrStream && qrStream.getVideoTracks ? qrStream.getVideoTracks()[0] : null);
+  if (!track || !qrOpen) return;
+  const hint = (typeof document !== 'undefined' && document.querySelector) ? document.querySelector('[data-qr-hint]') : null;
+  const modes = qrCapList(qrCaps && qrCaps.focusMode);
+  try {
+    if (modes.includes('single-shot')) {
+      const ok = await qrApplyAdvanced(track, { focusMode: 'single-shot' });
+      if (hint) hint.textContent = ok ? 'Фокусировка… держите телефон ровно' : 'Фокус обновляется автоматически — держите QR в рамке';
+      if (qrFocusTimer != null) clearTimeout(qrFocusTimer);
+      const gen = qrGen;
+      qrFocusTimer = setTimeout(() => {
+        qrFocusTimer = null;
+        if (gen !== qrGen || qrStop || !track) return;
+        try { qrApplyAdvanced(track, { focusMode: 'continuous' }); } catch { /* ignore */ }
+      }, 900);
+    } else if (modes.includes('continuous')) {
+      const ok = await qrApplyAdvanced(track, { focusMode: 'continuous' });
+      if (hint) hint.textContent = ok ? 'Фокус обновлён — наведите QR в рамку' : 'Фокус обновляется автоматически — держите QR в рамке';
+    } else if (hint) {
+      hint.textContent = 'Держите телефон ровно · поднесите QR ближе или дальше';
+    }
+  } catch { /* ignore */ }
+}
+
+async function qrToggleTorch() {
+  if (qrTorchBusy || !qrTrack || !qrTorchSupported(qrCaps) || !qrOpen) return;
+  const track = qrTrack;
+  const next = !qrTorchOn;
+  qrTorchBusy = true;
+  const ok = await qrApplyAdvanced(track, { torch: next });
+  qrTorchBusy = false;
+  if (!ok) { if (qrOpen && qrTrack === track) toast('Фонарик недоступен на этой камере', 'warn'); return; }
+  if (!qrOpen || qrTrack !== track) {
+    // Scanner closed/suspended while awaiting: never leave torch on a dead stream.
+    if (next) { try { const p = track.applyConstraints({ advanced: [{ torch: false }] }); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch { /* ignore */ } }
+    return;
+  }
+  qrTorchOn = next;
+  qrSetTorchButton();
 }
 
 async function qrLoop(gen) {
   if (qrStop || gen !== qrGen) return;
+  if (typeof document !== 'undefined' && document.hidden) { qrSuspendCamera(); return; }
   const video = $('#qr-video');
-  if (video && video.readyState >= 2 && !qrBusy) {
+  if (!video || !qrStream) return;
+  // Recover from OS/Safari pausing the video without ending the track (no frozen frame).
+  if (video.paused && video.srcObject) {
+    try { const p = video.play(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch { /* ignore */ }
+  }
+  if (video.readyState >= 2 && !qrBusy) {
     qrBusy = gen;
     try {
-      let text = '';
-      if (qrDetector) {
-        const codes = await qrDetector.detect(video);
-        if (gen === qrGen && codes?.length) text = codes[0].rawValue;
-      } else if (window.jsQR) {
-        const canvas = document.createElement('canvas');
-        const w = Math.min(640, video.videoWidth || 640);
-        const h = Math.round(w * (video.videoHeight / Math.max(1, video.videoWidth)));
-        canvas.width = w; canvas.height = h;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        ctx.drawImage(video, 0, 0, w, h);
-        const img = ctx.getImageData(0, 0, w, h);
-        const code = window.jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
-        if (gen === qrGen && code) text = code.data;
-      }
+      const text = await qrDecodeOnce(video, gen);
       if (qrBusy === gen) qrBusy = 0;
       if (gen !== qrGen || qrStop) return;
       if (text) {
+        qrEmptyStreak = 0;
         closeQrScanner();
         await handleQrText(text);
         return;
       }
-    } catch { if (qrBusy === gen) qrBusy = 0; }
+      qrEmptyStreak++;
+    } catch { if (qrBusy === gen) qrBusy = 0; qrEmptyStreak++; }
   }
   if (gen !== qrGen || qrStop) return;
-  qrTimer = setTimeout(() => qrLoop(gen), 300);
+  const jsqrOnly = !qrDetector || qrDetectorBroken;
+  const gap = (jsqrOnly && qrEmptyStreak >= QR_JSQR_IDLE_AFTER) ? QR_SCAN_GAP_IDLE_MS : QR_SCAN_GAP_MS;
+  qrTimer = setTimeout(() => qrLoop(gen), gap);
+}
+
+function qrStopStream() {
+  if (qrFocusTimer != null) { clearTimeout(qrFocusTimer); qrFocusTimer = null; }
+  // Explicit torch off first (R1): backgrounding must not leave the flashlight on.
+  if (qrTorchOn && qrTrack && qrTorchSupported(qrCaps)) {
+    try { const p = qrTrack.applyConstraints({ advanced: [{ torch: false }] }); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch { /* ignore */ }
+  }
+  try { if (qrStream && qrStream.getTracks) qrStream.getTracks().forEach(t => { try { t.stop(); } catch { /* ignore */ } }); } catch { /* ignore */ }
+  qrStream = null;
+  qrTrack = null;
+  qrCaps = {};
+  qrTorchOn = false;
+  qrTorchBusy = false;
+  qrDetector = null;
+  let video = null;
+  try { if (typeof document !== 'undefined' && typeof document.getElementById === 'function') video = document.getElementById('qr-video'); } catch { video = null; }
+  if (video) {
+    try { video.pause(); } catch { /* ignore */ }
+    try { video.srcObject = null; } catch { /* ignore */ }
+  }
 }
 
 function closeQrScanner() {
+  qrOpen = false;
+  qrResumePending = false;
   qrStop = true;
   qrGen++;
   if (qrTimer != null) { clearTimeout(qrTimer); qrTimer = null; }
-  try { qrStream?.getTracks().forEach(t => t.stop()); } catch {}
-  qrStream = null;
-  qrDetector = null;
+  qrStopStream();
   qrBusy = 0;
+  qrDetectorBroken = false;
+  qrEmptyStreak = 0;
   const root = $('#modal-root');
   if (root?.querySelector('.qr-modal')) root.innerHTML = '';
   // The scanner takes over #modal-root directly (it is not in S.modal), so
@@ -11619,6 +11986,22 @@ function closeQrScanner() {
   // must release the inert/aria-hidden layer and restore focus, exactly like
   // closeModal. Guarded for unit harnesses that extract only this function.
   try { if (typeof deactivateModalLayer === 'function') deactivateModalLayer(); } catch {}
+}
+
+// 5.77 R1: lifecycle listeners (visibilitychange/pagehide/blur -> full stop;
+// visible/pageshow/focus -> fresh stream if the QR scanner is still open).
+function qrOnVisibilityChange() {
+  if (typeof document !== 'undefined' && document.hidden) { qrSuspendCamera(); return; }
+  return qrResumeCamera();
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', qrOnVisibilityChange);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', () => { qrSuspendCamera(); });
+  window.addEventListener('pageshow', () => qrResumeCamera());
+  window.addEventListener('blur', () => { qrSuspendCamera(); });
+  window.addEventListener('focus', () => qrResumeCamera());
 }
 
 /* === EVENTS_APPEND === */
@@ -12366,6 +12749,8 @@ document.addEventListener('click', async e => {
   if (action === 'transfer:generate') { generateTransfer(); return; }
   if (action === 'transfer:copy') { copyText(S.transfer?.code || ''); return; }
   if (action === 'manual:toggle') { toggleManualAccordion(target.closest('.acc')); return; }
+  if (action === 'qr:refocus') { qrRefocus(); return; }
+  if (action === 'qr:torch') { qrToggleTorch(); return; }
   if (action === 'qr:close') { closeQrScanner(); deactivateModalLayer(); return; }
 });
 
@@ -12704,7 +13089,7 @@ document.addEventListener('touchcancel', () => { tabSwipe = null; }, { passive: 
 /* The APK WebView does not native-scroll inside its layout, so vertical drag
    and inertia are driven here. Browsers keep their own scrolling. */
 if (window.AndroidNotify || window.AndroidHttp) {
-  const ignoreScrollStart = '.swipe-track, [contenteditable="true"]';
+  const ignoreScrollStart = '.swipe-track, .hero-3d-canvas, [contenteditable="true"]';
   let touch = null;
   let suppressClickUntil = 0;
   document.addEventListener('touchstart', e => {
